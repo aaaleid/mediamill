@@ -1,5 +1,8 @@
 # MediaMill
 
+[![Crates.io](https://img.shields.io/crates/v/mediamill.svg)](https://crates.io/crates/mediamill)
+[![CI](https://github.com/aaaleid/mediamill/actions/workflows/ci.yml/badge.svg)](https://github.com/aaaleid/mediamill/actions/workflows/ci.yml)
+
 A terminal UI for converting and compressing videos and images.
 
 MediaMill uses **SVT-AV1** for its default video preset and its own AVIF pipeline for
@@ -51,6 +54,12 @@ decoded through FFmpeg before they enter the image pipeline, so they work even w
 ImageMagick was built without AVIF support.
 
 ## Installation
+
+Install the published crate:
+
+```console
+cargo install mediamill
+```
 
 Build from a checkout:
 
