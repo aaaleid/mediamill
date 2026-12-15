@@ -271,7 +271,7 @@ mod tests {
         let video_job = plan.jobs.iter().find(|job| job.source == video).unwrap();
         assert_eq!(video_job.kind, MediaKind::Video);
         assert_eq!(video_job.target, temp.path().join("converted/clip.mp4"));
-        assert_eq!(video_job.output_label(), "H.264 · libx264");
+        assert_eq!(video_job.output_label(), "H.264 / AVC · libx264");
 
         let image_job = plan.jobs.iter().find(|job| job.source == image).unwrap();
         assert_eq!(image_job.kind, MediaKind::Image);

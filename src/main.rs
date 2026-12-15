@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mediamill::app::{App, Screen};
 use mediamill::capabilities::Capabilities;
+use mediamill::codec_guidance;
 use mediamill::media::media_kind;
 use mediamill::tools::{Tools, version_line};
 use mediamill::ui;
@@ -101,7 +102,18 @@ fn run_capabilities() {
     println!("Video encoders: {}", capabilities.encoders.len());
     for codec in capabilities.codecs() {
         let encoders = capabilities.encoders_for_codec(&codec);
-        println!("  {}", mediamill::capabilities::codec_label(&codec));
+        let description = capabilities
+            .codec_info(&codec)
+            .and_then(|info| info.long_name.as_deref())
+            .unwrap_or("no FFmpeg description reported");
+        println!(
+            "  {} — {}",
+            mediamill::capabilities::codec_label(&codec),
+            description
+        );
+        if let Some(guidance) = codec_guidance::for_codec(&codec) {
+            println!("    Best for (guidance): {}", guidance.best_for);
+        }
         for encoder in encoders {
             println!(
                 "    {:<28} {:<14} {}",

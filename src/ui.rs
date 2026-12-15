@@ -1,6 +1,7 @@
 use crate::app::{
     App, Focus, Overlay, SETTINGS, Screen, StatusKind, SummaryItem, SummaryStatus, format_duration,
 };
+use crate::codec_guidance;
 use crate::media::format_bytes;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
@@ -1022,38 +1023,70 @@ fn draw_picker(frame: &mut Frame, app: &mut App) {
     let sections = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
-        Constraint::Length(4),
+        Constraint::Length(6),
     ])
     .split(inner);
     let width = sections[0].width as usize;
     let marker_width = 2usize;
-    let items: Vec<ListItem<'static>> = state
-        .options
-        .iter()
-        .enumerate()
-        .map(|(index, option)| {
-            let label = if option.enabled {
-                option.label.clone()
-            } else {
-                format!("{} (unavailable)", option.label)
-            };
-            let label = truncate_right(&label, width.saturating_sub(marker_width));
-            let label = pad_right(&label, width.saturating_sub(marker_width));
-            let label_style = if option.enabled {
-                Style::new().fg(TEXT)
-            } else {
-                Style::new().fg(FAINT)
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    if index == state.cursor { "› " } else { "  " },
-                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(label, label_style),
-            ]))
-        })
-        .collect();
-    app.picker_list_state.select(Some(state.cursor));
+    let mut items: Vec<ListItem<'static>> = Vec::new();
+    let mut selected_row = None;
+    for (index, option) in state.options.iter().enumerate() {
+        if let Some(section) = &option.section {
+            if !items.is_empty() {
+                items.push(ListItem::new(Line::from("")));
+            }
+            items.push(ListItem::new(Line::from(Span::styled(
+                pad_right(&truncate_right(&format!("  {section}"), width), width),
+                Style::new().fg(MUTED).add_modifier(Modifier::BOLD),
+            ))));
+        }
+
+        let label = if option.enabled {
+            option.label.clone()
+        } else {
+            format!("{} (unavailable)", option.label)
+        };
+        let available = width.saturating_sub(marker_width);
+        let has_note =
+            option.note.as_deref().is_some_and(|note| !note.is_empty()) && available >= 28;
+        let label_width = if has_note {
+            available.saturating_sub(16).min(24)
+        } else {
+            available
+        };
+        let note_width = if has_note {
+            available.saturating_sub(label_width + 2)
+        } else {
+            0
+        };
+        let label = pad_right(&truncate_right(&label, label_width), label_width);
+        let label_style = if option.enabled {
+            Style::new().fg(TEXT)
+        } else {
+            Style::new().fg(FAINT)
+        };
+        let mut spans = vec![
+            Span::styled(
+                if index == state.cursor { "› " } else { "  " },
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(label, label_style),
+        ];
+        if note_width > 0 {
+            let note = option.note.as_deref().unwrap_or_default();
+            let note = pad_right(&truncate_right(note, note_width), note_width);
+            spans.push(Span::styled("  ", Style::new().fg(FAINT)));
+            spans.push(Span::styled(
+                note,
+                Style::new().fg(if option.enabled { MUTED } else { FAINT }),
+            ));
+        }
+        if index == state.cursor {
+            selected_row = Some(items.len());
+        }
+        items.push(ListItem::new(Line::from(spans)));
+    }
+    app.picker_list_state.select(selected_row);
     let list = List::new(items)
         .style(Style::new().bg(PANEL).fg(TEXT))
         .highlight_style(Style::new().bg(HIGHLIGHT).add_modifier(Modifier::BOLD));
@@ -1085,13 +1118,23 @@ fn draw_picker(frame: &mut Frame, app: &mut App) {
         .filter(|option| !option.enabled)
         .map(|_| ERROR)
         .unwrap_or(MUTED);
+    let detail_lines = detail
+        .lines()
+        .map(|line| {
+            let color = if line.starts_with("Best for") {
+                ACCENT
+            } else if line.starts_with("Guidance") {
+                MUTED
+            } else {
+                detail_color
+            };
+            Line::from(Span::styled(line.to_string(), Style::new().fg(color)))
+        })
+        .collect::<Vec<_>>();
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            detail,
-            Style::new().fg(detail_color),
-        )))
-        .wrap(Wrap { trim: true })
-        .style(Style::new().bg(PANEL).fg(TEXT)),
+        Paragraph::new(detail_lines)
+            .wrap(Wrap { trim: true })
+            .style(Style::new().bg(PANEL).fg(TEXT)),
         sections[2],
     );
 }
@@ -1215,10 +1258,17 @@ fn draw_encoder_options(frame: &mut Frame, app: &mut App) {
             .join(", ");
         meta.push_str(&format!(" · choices [{choices}]"));
     }
-    let info = vec![
-        Line::from(Span::styled(option.description, Style::new().fg(TEXT))),
-        Line::from(Span::styled(meta, Style::new().fg(MUTED))),
-    ];
+    let mut info = vec![Line::from(Span::styled(
+        option.description,
+        Style::new().fg(TEXT),
+    ))];
+    if let Some(hint) = codec_guidance::option_hint(&option.name) {
+        info.push(Line::from(Span::styled(
+            format!("Guidance: {hint}"),
+            Style::new().fg(MUTED),
+        )));
+    }
+    info.push(Line::from(Span::styled(meta, Style::new().fg(MUTED))));
     frame.render_widget(
         Paragraph::new(info)
             .wrap(Wrap { trim: true })
@@ -1433,12 +1483,16 @@ mod tests {
                     detail: "software · AV1 (SVT)".to_string(),
                     value: "libsvtav1".to_string(),
                     enabled: true,
+                    note: None,
+                    section: None,
                 },
                 PickerOption {
                     label: "av1_nvenc".to_string(),
                     detail: "NVENC/CUDA · AV1 (NVENC)".to_string(),
                     value: "av1_nvenc".to_string(),
                     enabled: true,
+                    note: None,
+                    section: None,
                 },
             ],
             cursor: 1,
@@ -1471,6 +1525,10 @@ mod tests {
         assert!(options.contains("Encoder options"), "{options}");
         assert!(options.contains("-preset"), "{options}");
         assert!(options.contains("Encoding preset"), "{options}");
+        assert!(
+            options.contains("values are not comparable between"),
+            "{options}"
+        );
 
         app.overlay = Overlay::EditOption {
             cursor: 0,
@@ -1482,6 +1540,59 @@ mod tests {
         assert!(editor.contains("Option -preset"), "{editor}");
         assert!(editor.contains("10"), "{editor}");
         assert!(editor.contains("removes the override"), "{editor}");
+    }
+
+    #[test]
+    fn codec_picker_shows_groups_notes_and_guidance() {
+        let (_temp, mut app) = test_app();
+        app.overlay = Overlay::Picker(PickerState {
+            title: "Video codec".to_string(),
+            setting: Setting::VideoCodec,
+            options: vec![
+                PickerOption {
+                    label: "H.264 / AVC".to_string(),
+                    note: Some("Best for: broad playback compatibility".to_string()),
+                    detail: "Best for (guidance): Broad playback compatibility.\nFFmpeg: H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\nEncoders in this build: 3 (software, NVENC/CUDA, QSV)\nGuidance, not a guarantee; device and player support varies."
+                        .to_string(),
+                    value: "h264".to_string(),
+                    enabled: true,
+                    section: Some("Common codecs".to_string()),
+                },
+                PickerOption {
+                    label: "a64_multi".to_string(),
+                    note: Some("FFmpeg: Multicolor charset for Commodore 64".to_string()),
+                    detail: "FFmpeg: Multicolor charset for Commodore 64\nEncoders in this build: 1 (software)"
+                        .to_string(),
+                    value: "a64_multi".to_string(),
+                    enabled: true,
+                    section: Some("Other FFmpeg codecs".to_string()),
+                },
+            ],
+            cursor: 0,
+        });
+        let screen = render(&mut app, 120, 40);
+        assert!(screen.contains("Common codecs"), "{screen}");
+        assert!(screen.contains("Other FFmpeg codecs"), "{screen}");
+        assert!(
+            screen.contains("Best for: broad playback compatibility"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("FFmpeg: Multicolor charset for Commodore 64"),
+            "{screen}"
+        );
+        assert!(screen.contains("Guidance, not a guarantee"), "{screen}");
+    }
+
+    #[test]
+    fn selected_codec_detail_shows_guidance_and_ffmpeg_description() {
+        let (_temp, mut app) = test_app();
+        let screen = render(&mut app, 160, 50);
+        assert!(screen.contains("Best for (guidance):"), "{screen}");
+        assert!(
+            screen.contains("FFmpeg: Alliance for Open Media"),
+            "{screen}"
+        );
     }
 
     #[test]

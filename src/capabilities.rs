@@ -3,10 +3,11 @@
 //! The catalog is intentionally derived from the installed FFmpeg build and the
 //! host OS. No GPU model, vendor default, or per-machine choice is compiled in.
 
+use crate::codec_guidance;
 use crate::tools::capture_with_timeout;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,6 +110,18 @@ pub struct EncoderEntry {
     pub backend: Backend,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodecInfo {
+    pub id: String,
+    pub long_name: Option<String>,
+    pub decode: bool,
+    pub encode: bool,
+    pub video: bool,
+    pub intra_only: bool,
+    pub lossy: bool,
+    pub lossless: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct OptionChoice {
     pub name: String,
@@ -144,6 +157,7 @@ pub struct ContainerInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Capabilities {
     pub encoders: Vec<EncoderEntry>,
+    pub codec_catalog: BTreeMap<String, CodecInfo>,
     pub hwaccels: Vec<String>,
     pub filters: BTreeSet<String>,
     pub devices: Vec<PipelineDevice>,
@@ -169,6 +183,10 @@ impl Capabilities {
 
         match run_ffmpeg(&["-encoders"]) {
             Ok(output) => capabilities.encoders = parse_encoders(&output),
+            Err(err) => capabilities.warnings.push(err),
+        }
+        match run_ffmpeg(&["-codecs"]) {
+            Ok(output) => capabilities.codec_catalog = parse_codec_catalog(&output),
             Err(err) => capabilities.warnings.push(err),
         }
         match run_ffmpeg(&["-hwaccels"]) {
@@ -230,6 +248,10 @@ impl Capabilities {
                 .cmp(&codec_label(right).to_lowercase())
         });
         codecs
+    }
+
+    pub fn codec_info(&self, codec: &str) -> Option<&CodecInfo> {
+        self.codec_catalog.get(codec)
     }
 
     pub fn encoder(&self, name: &str) -> Option<&EncoderEntry> {
@@ -305,7 +327,54 @@ impl Capabilities {
                     description: "H.264 (QSV)".to_string(),
                     backend: Backend::Qsv,
                 },
+                EncoderEntry {
+                    name: "libvpx".to_string(),
+                    codec: "vp8".to_string(),
+                    description: "libvpx VP8".to_string(),
+                    backend: Backend::Software,
+                },
             ],
+            codec_catalog: BTreeMap::from([
+                (
+                    "av1".to_string(),
+                    CodecInfo {
+                        id: "av1".to_string(),
+                        long_name: Some("Alliance for Open Media AV1".to_string()),
+                        decode: true,
+                        encode: true,
+                        video: true,
+                        intra_only: false,
+                        lossy: true,
+                        lossless: true,
+                    },
+                ),
+                (
+                    "h264".to_string(),
+                    CodecInfo {
+                        id: "h264".to_string(),
+                        long_name: Some("H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10".to_string()),
+                        decode: true,
+                        encode: true,
+                        video: true,
+                        intra_only: false,
+                        lossy: true,
+                        lossless: true,
+                    },
+                ),
+                (
+                    "vp8".to_string(),
+                    CodecInfo {
+                        id: "vp8".to_string(),
+                        long_name: Some("Google VP8".to_string()),
+                        decode: true,
+                        encode: true,
+                        video: true,
+                        intra_only: false,
+                        lossy: true,
+                        lossless: false,
+                    },
+                ),
+            ]),
             hwaccels: vec!["cuda".to_string(), "vaapi".to_string(), "qsv".to_string()],
             filters,
             devices: vec![
@@ -344,6 +413,9 @@ impl Capabilities {
 }
 
 pub fn codec_label(codec: &str) -> String {
+    if let Some(guidance) = codec_guidance::for_codec(codec) {
+        return guidance.name.to_string();
+    }
     match codec {
         "av1" => "AV1".to_string(),
         "hevc" => "HEVC".to_string(),
@@ -443,6 +515,88 @@ fn parse_encoders(output: &str) -> Vec<EncoderEntry> {
 fn codec_from_description(description: &str) -> Option<&str> {
     let (_, rest) = description.rsplit_once("(codec ")?;
     rest.split_once(')').map(|(codec, _)| codec.trim())
+}
+
+struct CodecFlags {
+    decode: bool,
+    encode: bool,
+    video: bool,
+    intra_only: bool,
+    lossy: bool,
+    lossless: bool,
+}
+
+fn parse_codec_flags(flags: &str) -> Option<CodecFlags> {
+    let chars: Vec<char> = flags.chars().collect();
+    if chars.len() < 6 {
+        return None;
+    }
+    Some(CodecFlags {
+        decode: chars[0] == 'D',
+        encode: chars[1] == 'E',
+        video: chars[2] == 'V',
+        intra_only: chars[3] == 'I',
+        lossy: chars[4] == 'L',
+        lossless: chars[5] == 'S',
+    })
+}
+
+fn strip_codec_lists(description: &str) -> String {
+    let mut value = description;
+    for marker in [" (decoders:", " (encoders:"] {
+        if let Some(index) = value.find(marker) {
+            value = &value[..index];
+        }
+    }
+    value.trim().to_string()
+}
+
+fn parse_codec_catalog(output: &str) -> BTreeMap<String, CodecInfo> {
+    let mut catalog = BTreeMap::new();
+    let mut in_list = false;
+
+    for line in output.lines() {
+        if !in_list {
+            if is_list_separator(line) {
+                in_list = true;
+            }
+            continue;
+        }
+
+        let line = line.trim_start();
+        let Some((flags, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(flags) = parse_codec_flags(flags) else {
+            continue;
+        };
+        if !flags.video {
+            continue;
+        }
+
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            continue;
+        }
+        let (id, description) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let description = description.trim_start();
+        let long_name = strip_codec_lists(description);
+        catalog.insert(
+            id.to_string(),
+            CodecInfo {
+                id: id.to_string(),
+                long_name: (!long_name.is_empty()).then_some(long_name),
+                decode: flags.decode,
+                encode: flags.encode,
+                video: flags.video,
+                intra_only: flags.intra_only,
+                lossy: flags.lossy,
+                lossless: flags.lossless,
+            },
+        );
+    }
+
+    catalog
 }
 
 fn parse_hwaccels(output: &str) -> Vec<String> {
@@ -848,6 +1002,24 @@ hevc_vaapi AVOptions:
 Exiting with exit code 0
 "#;
 
+    const CODECS: &str = r#"
+Codecs:
+ D..... = Decoding supported
+ .E.... = Encoding supported
+ ..V... = Video codec
+ ..A... = Audio codec
+ ..S... = Subtitle codec
+ ...I.. = Intra frame-only codec
+ ....L. = Lossy compression
+ .....S = Lossless compression
+ -------
+ DEV.LS av1  Alliance for Open Media AV1 (decoders: libdav1d libaom-av1 av1) (encoders: libaom-av1 librav1e libsvtav1 av1_nvenc)
+ .EVIL. a64_multi Multicolor charset for Commodore 64 (encoders: a64multi)
+ DEV..S ffv1 FFmpeg video codec #1 (encoders: ffv1 ffv1_vulkan)
+ DEV.L. nodesc
+ .E.A.. aac AAC (Advanced Audio Coding) (encoders: aac)
+"#;
+
     #[test]
     fn parses_video_encoders_and_backends() {
         let encoders = parse_encoders(ENCODERS);
@@ -888,6 +1060,35 @@ Exiting with exit code 0
                 .iter()
                 .all(|option| option.name != "allow_sw" && option.name != "require_sw")
         );
+    }
+
+    #[test]
+    fn parses_codec_catalog_flags_names_and_skips_audio() {
+        let catalog = parse_codec_catalog(CODECS);
+        assert_eq!(catalog.len(), 4);
+        let av1 = catalog.get("av1").unwrap();
+        assert_eq!(
+            av1.long_name.as_deref(),
+            Some("Alliance for Open Media AV1")
+        );
+        assert!(av1.encode && av1.decode && av1.video);
+        assert!(av1.lossy && av1.lossless);
+        assert!(!av1.intra_only);
+
+        let a64 = catalog.get("a64_multi").unwrap();
+        assert!(!a64.decode && a64.encode);
+        assert!(a64.intra_only && a64.lossy && !a64.lossless);
+
+        let ffv1 = catalog.get("ffv1").unwrap();
+        assert_eq!(ffv1.long_name.as_deref(), Some("FFmpeg video codec #1"));
+        assert!(ffv1.lossless && !ffv1.lossy);
+        assert_eq!(
+            catalog
+                .get("nodesc")
+                .and_then(|codec| codec.long_name.as_deref()),
+            None
+        );
+        assert!(!catalog.contains_key("aac"));
     }
 
     #[test]

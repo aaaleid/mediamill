@@ -25,6 +25,7 @@ FFmpeg otherwise. The binary is tested on Linux.
 Every time MediaMill starts, it asks FFmpeg for its catalog:
 
 - video encoders from `ffmpeg -encoders`
+- codec names, flags, and descriptions from `ffmpeg -codecs`
 - hardware acceleration methods from `ffmpeg -hwaccels`
 - filters from `ffmpeg -filters`
 - containers from `ffmpeg -formats`
@@ -58,6 +59,8 @@ retry with a different encoder or with the CPU.
 - Browse folders, move between directories, and select files across folders.
 - Compress and convert both videos and images in one batch.
 - Select from every video encoder FFmpeg reports, grouped by codec and backend.
+- See FFmpeg codec descriptions, properties, and backend availability, with a small
+  curated "Best for" guide for common codecs.
 - Select a specific pipeline device for hardware encoders.
 - Choose software or hardware decode and scale stages where they are implemented.
 - Edit the encoder's own AVOptions and rate controls; there is no universal quality
@@ -174,7 +177,7 @@ Relative output folders are resolved separately for each source file.
 
 | Setting | Notes |
 | --- | --- |
-| Video codec | Every codec that has at least one encoder in the installed FFmpeg |
+| Video codec | Every codec that has at least one encoder in the installed FFmpeg, grouped into common and other codecs |
 | Video encoder | Every matching encoder, with its backend |
 | Pipeline device | The devices discovered for the selected hardware backend |
 | Decode | Software, or hardware for NVENC/CUDA and VAAPI when supported |
@@ -206,6 +209,42 @@ other codecs to AAC 256k. WebM and Ogg copy Opus/Vorbis and otherwise encode Opu
 160k. `AAC 256k` is not offered for WebM/Ogg, and `Opus 160k` is offered only for
 MP4, MOV, Matroska, WebM, and Ogg.
 
+#### Codec guidance
+
+The codec picker has two sections: common codecs first, then all other codecs that
+have an encoder in the installed FFmpeg. Nothing is hidden. For every codec the
+picker shows a short description next to the name and a fuller detail pane for the
+selected entry.
+
+The technical description is generated at startup from the installed FFmpeg:
+
+- codec name, long description, and flags from `ffmpeg -codecs`
+- encoder count from `ffmpeg -encoders`
+- software and hardware backends present on this machine
+- codec properties: lossy/lossless modes, intra-only, and encode/decode support
+
+Codecs without an FFmpeg description show "No FFmpeg description reported". Long
+codec names that exceed the picker width are truncated in the row; the detail pane
+contains the full value.
+
+The **"Best for (guidance)"** line is editorial. It covers a small set of common
+codecs and is intentionally not generated from codec flags:
+
+| Codec | Best for (guidance) |
+| --- | --- |
+| H.264 / AVC | Broad playback compatibility on phones, browsers, TVs, and older devices |
+| HEVC / H.265 | 4K delivery and Apple ecosystems; playback support depends on the device |
+| AV1 | Modern web and streaming; requires recent player or hardware support |
+| VP9 | Web video |
+| MPEG-2 | Legacy broadcast and DVD workflows |
+| ProRes | Editing and post-production intermediates |
+| FFV1 | Lossless archiving |
+| Motion JPEG | Cameras and frame-accurate capture |
+
+This is guidance, not a guarantee. Codec-level lossless flags mean the codec
+supports lossless mode; they do not mean the selected encoder or options will use a
+lossless mode. Hardware availability is specific to this FFmpeg build and machine.
+
 #### Encoder options
 
 The encoder options editor lists every AVOption FFmpeg reports for the selected
@@ -216,6 +255,14 @@ Entering an empty value removes the override so FFmpeg uses its own default.
 Device selection and fallback policy are not arbitrary encoder options. MediaMill
 manages them through the Pipeline device and Decode/Scale settings. Integer and float
 options with a reported range are checked before the value is stored.
+
+For common controls, the detail pane adds a plain-language explanation. Lower
+CRF/CQ/QP values generally produce larger files; the relationship is not fixed.
+`CRF`, `CQ`, and `QP` are codec-specific rate controls, not compression-ratio
+values. A 60-second output at 8 Mb/s is about 57 MiB of video
+(`8,000,000 × 60 ÷ 8`), excluding audio and container overhead. Actual bitrate and
+size depend on the source and all selected encoder options, so MediaMill does not
+display a guaranteed compression ratio.
 
 #### Per-codec defaults
 
@@ -298,6 +345,19 @@ writes an opaque image and is intended only when `avifenc` is unavailable.
 Transcoding is lossy. Keep irreplaceable originals somewhere else if the bytes
 matter, not just the picture.
 
+## Screenshots
+
+Each release adds versioned captures from the release binary. The screenshots use
+synthetic demo media only and contain no personal paths or files.
+
+![MediaMill 0.3.0 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.3.0/docs/screenshots/v0.3.0-codec-picker.png)
+
+![MediaMill 0.3.0 main interface](https://raw.githubusercontent.com/aaaleid/mediamill/v0.3.0/docs/screenshots/v0.3.0-main.png)
+
+![MediaMill 0.3.0 rate-control guidance](https://raw.githubusercontent.com/aaaleid/mediamill/v0.3.0/docs/screenshots/v0.3.0-encoder-options.png)
+
+The previous 0.2.0 captures remain archived under `docs/screenshots/`.
+
 ## Development
 
 ```console
@@ -318,6 +378,14 @@ construction for software, NVENC/CUDA, VAAPI, QSV, AMF, VideoToolbox, and Vulkan
 
 External tools are located with `tools::on_path` before they are used. MediaMill is
 fully local and makes no network requests.
+
+Release checklist for screenshots: build the release binary from the release commit,
+capture the main screen, the codec picker, and any changed control panel (such as the
+encoder options) using synthetic demo media, save the images as
+`docs/screenshots/vX.Y.Z-main.png`, `vX.Y.Z-codec-picker.png`, and any additional
+`vX.Y.Z-*.png`, update the links above, and include the same images in the release
+notes. Link the images by their release-tag raw URLs so each crate version renders
+its own screenshots. Keep old versions.
 
 ## License
 

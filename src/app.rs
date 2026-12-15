@@ -1,6 +1,7 @@
 use crate::capabilities::{
-    Backend, Capabilities, EncoderDetails, EncoderOption, PipelineDevice, codec_label,
+    Backend, Capabilities, CodecInfo, EncoderDetails, EncoderOption, PipelineDevice, codec_label,
 };
+use crate::codec_guidance;
 use crate::config::{
     AUDIO_MODES, DEFAULT_OUTPUT_DIR, EDGE_OPTIONS, EncodeOptions, IMAGE_FORMATS, ImageConfig,
     MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, SavedCodecChoice, SavedDefaults, VideoConfig,
@@ -113,9 +114,11 @@ impl Setting {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickerOption {
     pub label: String,
+    pub note: Option<String>,
     pub detail: String,
     pub value: String,
     pub enabled: bool,
+    pub section: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1113,21 +1116,112 @@ impl App {
         }
     }
 
+    fn codec_picker_options(&self) -> Vec<PickerOption> {
+        let available = self.capabilities.codecs();
+        let mut options = Vec::new();
+        let mut added = HashSet::new();
+
+        for guidance in codec_guidance::CODEC_GUIDANCE {
+            if !available.iter().any(|codec| codec == guidance.id) {
+                continue;
+            }
+            let section = options
+                .is_empty()
+                .then_some("Common codecs")
+                .map(ToOwned::to_owned);
+            options.push(self.codec_picker_option(guidance.id, section));
+            added.insert(guidance.id.to_string());
+        }
+
+        let mut first_other = true;
+        for codec in available {
+            if added.contains(&codec) {
+                continue;
+            }
+            let section = first_other
+                .then_some("Other FFmpeg codecs")
+                .map(ToOwned::to_owned);
+            options.push(self.codec_picker_option(&codec, section));
+            first_other = false;
+        }
+
+        options
+    }
+
+    fn codec_picker_option(&self, codec: &str, section: Option<String>) -> PickerOption {
+        PickerOption {
+            label: codec_label(codec),
+            note: Some(self.codec_picker_note(codec)),
+            detail: self.codec_picker_detail(codec),
+            value: codec.to_string(),
+            enabled: true,
+            section,
+        }
+    }
+
+    fn codec_picker_note(&self, codec: &str) -> String {
+        if let Some(guidance) = codec_guidance::for_codec(codec) {
+            return format!("Best for: {}", guidance.short_best_for);
+        }
+        if let Some(long_name) = self
+            .capabilities
+            .codec_info(codec)
+            .and_then(|info| info.long_name.as_deref())
+        {
+            return format!("FFmpeg: {long_name}");
+        }
+        "No FFmpeg description reported".to_string()
+    }
+
+    fn codec_picker_detail(&self, codec: &str) -> String {
+        let guidance = codec_guidance::for_codec(codec);
+        let info = self.capabilities.codec_info(codec);
+        let mut lines = Vec::new();
+
+        if let Some(guidance) = guidance {
+            lines.push(format!("Best for (guidance): {}", guidance.best_for));
+        }
+        match info.and_then(|info| info.long_name.as_deref()) {
+            Some(long_name) => lines.push(format!("FFmpeg: {long_name}")),
+            None => lines.push("FFmpeg: no description reported".to_string()),
+        }
+        if let Some(info) = info {
+            let properties = codec_property_summary(info);
+            if !properties.is_empty() {
+                lines.push(format!("Codec: {properties}"));
+            }
+        }
+
+        let encoders = self.capabilities.encoders_for_codec(codec);
+        let mut backends: Vec<Backend> = Vec::new();
+        for encoder in &encoders {
+            if !backends.contains(&encoder.backend) {
+                backends.push(encoder.backend);
+            }
+        }
+        let backend_labels = backends
+            .iter()
+            .map(|backend| backend.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(if encoders.is_empty() {
+            "Encoders in this build: none".to_string()
+        } else {
+            format!(
+                "Encoders in this build: {} ({backend_labels})",
+                encoders.len()
+            )
+        });
+        if guidance.is_some() {
+            lines.push("Guidance, not a guarantee; device and player support varies.".to_string());
+        }
+        lines.join("\n")
+    }
+
     fn picker_data(&self, setting: Setting) -> Result<(&'static str, Vec<PickerOption>), String> {
         let mut options = Vec::new();
         match setting {
-            Setting::VideoCodec => {
-                for codec in self.capabilities.codecs() {
-                    let count = self.capabilities.encoders_for_codec(&codec).len();
-                    options.push(PickerOption {
-                        label: codec_label(&codec),
-                        detail: format!("{count} encoder(s)"),
-                        value: codec,
-                        enabled: true,
-                    });
-                }
-                Ok(("Video codec", options))
-            }
+            Setting::VideoCodec => Ok(("Video codec", self.codec_picker_options())),
             Setting::VideoEncoder => {
                 if self.video.codec.is_empty() {
                     return Err("No video codec is selected.".to_string());
@@ -1143,6 +1237,8 @@ impl App {
                         detail: format!("{} · {}", encoder.backend.label(), encoder.description),
                         value: encoder.name.clone(),
                         enabled,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok(("Video encoder", options))
@@ -1157,6 +1253,8 @@ impl App {
                         detail: device.detail.clone(),
                         value: encode_device(device),
                         enabled: true,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok(("Pipeline device", options))
@@ -1167,6 +1265,8 @@ impl App {
                     detail: "CPU decode/scale stage".to_string(),
                     value: "software".to_string(),
                     enabled: true,
+                    note: None,
+                    section: None,
                 });
                 let decode = setting == Setting::Decode;
                 let supported = if decode {
@@ -1205,6 +1305,8 @@ impl App {
                             detail,
                             value: "hardware".to_string(),
                             enabled: supported,
+                            note: None,
+                            section: None,
                         });
                     }
                 }
@@ -1221,6 +1323,8 @@ impl App {
                         },
                         value: edge.map(|value| value.to_string()).unwrap_or_default(),
                         enabled: true,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok((
@@ -1238,6 +1342,8 @@ impl App {
                     detail: "Encoder default".to_string(),
                     value: String::new(),
                     enabled: true,
+                    note: None,
+                    section: None,
                 });
                 for format in self.software_pixel_formats() {
                     options.push(PickerOption {
@@ -1245,6 +1351,8 @@ impl App {
                         detail: "FFmpeg supported pixel format".to_string(),
                         value: format,
                         enabled: true,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok(("Pixel format", options))
@@ -1259,6 +1367,8 @@ impl App {
                         ),
                         value: container.muxer.clone(),
                         enabled: true,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok(("Container", options))
@@ -1279,6 +1389,8 @@ impl App {
                         },
                         value: mode.label().to_string(),
                         enabled,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok(("Audio", options))
@@ -1290,6 +1402,8 @@ impl App {
                         detail: format!(".{}", format.extension),
                         value: format.extension.to_string(),
                         enabled: true,
+                        note: None,
+                        section: None,
                     });
                 }
                 Ok(("Image format", options))
@@ -1636,11 +1750,25 @@ impl App {
 
     pub fn setting_detail(&self, setting: Setting) -> String {
         match setting {
-            Setting::VideoCodec => format!(
-                "Output codec. The selected encoder {} produces {}.",
-                self.video.encoder,
-                codec_label(&self.video.codec)
-            ),
+            Setting::VideoCodec => {
+                let guidance = codec_guidance::for_codec(&self.video.codec);
+                let info = self.capabilities.codec_info(&self.video.codec);
+                let mut parts = Vec::new();
+                if let Some(guidance) = guidance {
+                    parts.push(format!("Best for (guidance): {}", guidance.best_for));
+                }
+                if let Some(long_name) = info.and_then(|info| info.long_name.as_deref()) {
+                    parts.push(format!("FFmpeg: {long_name}."));
+                } else {
+                    parts.push("FFmpeg: no description reported".to_string());
+                }
+                let count = self
+                    .capabilities
+                    .encoders_for_codec(&self.video.codec)
+                    .len();
+                parts.push(format!("{count} encoder(s) in this build."));
+                parts.join(" ")
+            }
             Setting::VideoEncoder => {
                 let backend = self
                     .capabilities
@@ -2145,6 +2273,32 @@ fn compact_edge(edge: Option<u32>) -> String {
     }
 }
 
+fn codec_property_summary(info: &CodecInfo) -> String {
+    let mut parts = Vec::new();
+    match (info.lossy, info.lossless) {
+        (true, true) => parts.push("lossy + lossless compression".to_string()),
+        (true, false) => parts.push("lossy compression".to_string()),
+        (false, true) => parts.push("lossless compression".to_string()),
+        (false, false) => {}
+    }
+    if info.intra_only {
+        parts.push("intra-only".to_string());
+    }
+    let support = match (info.encode, info.decode) {
+        (true, true) => Some("encode + decode"),
+        (true, false) => Some("encode only"),
+        (false, true) => Some("decode only"),
+        (false, false) => None,
+    };
+    if let Some(support) = support {
+        parts.push(support.to_string());
+    }
+    if info.video {
+        parts.push("video".to_string());
+    }
+    parts.join("; ")
+}
+
 fn yes_no(value: bool) -> String {
     if value { "On" } else { "Off" }.to_string()
 }
@@ -2438,6 +2592,54 @@ mod tests {
         assert_eq!(picker.setting, Setting::VideoCodec);
         let selected = &picker.options[picker.cursor];
         assert_eq!(selected.value, "av1");
+    }
+
+    #[test]
+    fn codec_picker_groups_common_codecs_and_adds_notes() {
+        let (_temp, app) = test_app();
+        let (_, options) = app.picker_data(Setting::VideoCodec).unwrap();
+        let values: Vec<&str> = options.iter().map(|option| option.value.as_str()).collect();
+        assert_eq!(values, ["h264", "av1", "vp8"]);
+
+        let h264 = &options[0];
+        assert_eq!(h264.label, "H.264 / AVC");
+        assert_eq!(h264.section.as_deref(), Some("Common codecs"));
+        assert_eq!(
+            h264.note.as_deref(),
+            Some("Best for: broad playback compatibility")
+        );
+        assert!(
+            h264.detail.contains("Best for (guidance):"),
+            "{}",
+            h264.detail
+        );
+        assert!(
+            h264.detail.contains("FFmpeg: H.264 / AVC"),
+            "{}",
+            h264.detail
+        );
+        assert!(h264.detail.contains("lossy + lossless compression"));
+        assert!(
+            h264.detail
+                .contains("Encoders in this build: 3 (software, NVENC/CUDA, QSV)"),
+            "{}",
+            h264.detail
+        );
+        assert!(h264.detail.contains("Guidance, not a guarantee"));
+
+        let av1 = &options[1];
+        assert_eq!(av1.section, None);
+        assert!(av1.note.as_deref().unwrap().starts_with("Best for:"));
+
+        let vp8 = &options[2];
+        assert_eq!(vp8.section.as_deref(), Some("Other FFmpeg codecs"));
+        assert_eq!(vp8.note.as_deref(), Some("FFmpeg: Google VP8"));
+        assert!(
+            vp8.detail.contains("Encoders in this build: 1 (software)"),
+            "{}",
+            vp8.detail
+        );
+        assert!(!vp8.detail.contains("Best for (guidance):"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod app;
 pub mod capabilities;
+pub mod codec_guidance;
 pub mod config;
 pub mod engine;
 pub mod media;
