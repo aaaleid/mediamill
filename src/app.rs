@@ -1,14 +1,18 @@
+use crate::capabilities::{
+    Backend, Capabilities, EncoderDetails, EncoderOption, PipelineDevice, codec_label,
+};
+use crate::config::{
+    AUDIO_MODES, DEFAULT_OUTPUT_DIR, EDGE_OPTIONS, EncodeOptions, IMAGE_FORMATS, ImageConfig,
+    MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, SavedCodecChoice, SavedDefaults, VideoConfig,
+};
 use crate::engine::{CANCELLED_MESSAGE, Engine, EngineEvent, JobOutcome};
 use crate::media::{MediaKind, format_bytes, media_kind};
-use crate::plan::{
-    AUDIO_MODES, AudioMode, EDGE_OPTIONS, EncodeOptions, Job, MAX_CRF, MAX_IMAGE_QUALITY,
-    MIN_IMAGE_QUALITY, Skipped, plan_jobs,
-};
-use crate::profiles::{IMAGE_PROFILES, VIDEO_PROFILES};
+use crate::plan::{Job, Skipped, plan_jobs};
 use crate::tools::Tools;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
@@ -18,13 +22,6 @@ use std::time::{Duration, Instant};
 pub enum Focus {
     Files,
     Settings,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Overlay {
-    None,
-    Help,
-    EditOutput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +48,101 @@ pub enum SummaryStatus {
     Pending,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    VideoCodec,
+    VideoEncoder,
+    PipelineDevice,
+    Decode,
+    Scale,
+    MaxEdge,
+    PixelFormat,
+    EncoderOptions,
+    Container,
+    Audio,
+    ImageFormat,
+    ImageQuality,
+    ImageMaxEdge,
+    OutputFolder,
+    Overwrite,
+    StripMetadata,
+}
+
+pub const SETTINGS: [Setting; 16] = [
+    Setting::VideoCodec,
+    Setting::VideoEncoder,
+    Setting::PipelineDevice,
+    Setting::Decode,
+    Setting::Scale,
+    Setting::MaxEdge,
+    Setting::PixelFormat,
+    Setting::EncoderOptions,
+    Setting::Container,
+    Setting::Audio,
+    Setting::ImageFormat,
+    Setting::ImageQuality,
+    Setting::ImageMaxEdge,
+    Setting::OutputFolder,
+    Setting::Overwrite,
+    Setting::StripMetadata,
+];
+
+impl Setting {
+    pub fn label(self) -> &'static str {
+        match self {
+            Setting::VideoCodec => "Video codec",
+            Setting::VideoEncoder => "Video encoder",
+            Setting::PipelineDevice => "Pipeline device",
+            Setting::Decode => "Decode",
+            Setting::Scale => "Scale",
+            Setting::MaxEdge => "Video max edge",
+            Setting::PixelFormat => "Pixel format",
+            Setting::EncoderOptions => "Encoder options",
+            Setting::Container => "Container",
+            Setting::Audio => "Audio",
+            Setting::ImageFormat => "Image format",
+            Setting::ImageQuality => "Image quality",
+            Setting::ImageMaxEdge => "Image max edge",
+            Setting::OutputFolder => "Output folder",
+            Setting::Overwrite => "Overwrite",
+            Setting::StripMetadata => "Strip metadata",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickerOption {
+    pub label: String,
+    pub detail: String,
+    pub value: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickerState {
+    pub title: String,
+    pub setting: Setting,
+    pub options: Vec<PickerOption>,
+    pub cursor: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    None,
+    Help,
+    EditOutput,
+    Picker(PickerState),
+    EncoderOptions {
+        cursor: usize,
+    },
+    EditOption {
+        cursor: usize,
+        name: String,
+        input: String,
+        error: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
@@ -65,7 +157,7 @@ pub struct SummaryItem {
     pub source: PathBuf,
     pub target: Option<PathBuf>,
     pub status: SummaryStatus,
-    pub profile: Option<String>,
+    pub output_label: Option<String>,
     pub input_bytes: u64,
     pub output_bytes: u64,
     pub elapsed: Option<Duration>,
@@ -80,13 +172,13 @@ pub struct App {
     pub show_hidden: bool,
     pub focus: Focus,
     pub setting_cursor: usize,
-    pub video_profile_idx: usize,
-    pub image_profile_idx: usize,
-    pub video_crf: u8,
-    pub image_quality: u8,
-    pub video_edge_idx: usize,
-    pub image_edge_idx: usize,
-    pub audio: AudioMode,
+    pub capabilities: Capabilities,
+    pub encoder_details: HashMap<String, EncoderDetails>,
+    pub encoder_detail_errors: HashMap<String, String>,
+    pub video: VideoConfig,
+    pub image: ImageConfig,
+    saved_video_choices: SavedDefaults,
+    defaults_path: Option<PathBuf>,
     pub output_dir: String,
     pub overwrite: bool,
     pub strip_metadata: bool,
@@ -99,6 +191,8 @@ pub struct App {
     pub should_quit: bool,
     pub file_list_state: ListState,
     pub settings_list_state: ListState,
+    pub picker_list_state: ListState,
+    pub options_list_state: ListState,
     pub run_list_state: ListState,
     pub summary_list_state: ListState,
     pub jobs: Vec<Job>,
@@ -128,10 +222,42 @@ impl App {
         overwrite: bool,
         strip_metadata: bool,
     ) -> Result<Self, String> {
+        let capabilities = Capabilities::load();
+        let mut app = Self::new_with_capabilities(
+            start_dir,
+            preselected,
+            output_dir,
+            overwrite,
+            strip_metadata,
+            capabilities,
+        )?;
+        app.defaults_path = default_defaults_path();
+        app.load_saved_video_choices();
+        let codec = app.video.codec.clone();
+        app.apply_saved_video_choice(&codec);
+        app.status = app.ready_status();
+        app.status_kind = if app.has_core_tool_gap() || app.capabilities.encoders.is_empty() {
+            StatusKind::Warn
+        } else {
+            StatusKind::Info
+        };
+        Ok(app)
+    }
+
+    pub fn new_with_capabilities(
+        start_dir: PathBuf,
+        preselected: Option<PathBuf>,
+        output_dir: String,
+        overwrite: bool,
+        strip_metadata: bool,
+        capabilities: Capabilities,
+    ) -> Result<Self, String> {
         let cwd = fs::canonicalize(&start_dir).unwrap_or(start_dir);
         let entries = read_entries(&cwd, false)
             .map_err(|err| format!("could not read {}: {err}", cwd.display()))?;
         let tools = Tools::detect();
+        let video = VideoConfig::initial(&capabilities);
+        let image = ImageConfig::default();
 
         let mut app = Self {
             cwd,
@@ -141,15 +267,15 @@ impl App {
             show_hidden: false,
             focus: Focus::Files,
             setting_cursor: 0,
-            video_profile_idx: 0,
-            image_profile_idx: 0,
-            video_crf: VIDEO_PROFILES[0].default_crf,
-            image_quality: IMAGE_PROFILES[0].default_quality,
-            video_edge_idx: 0,
-            image_edge_idx: 0,
-            audio: AudioMode::Auto,
+            capabilities,
+            encoder_details: HashMap::new(),
+            encoder_detail_errors: HashMap::new(),
+            video,
+            image,
+            saved_video_choices: SavedDefaults::default(),
+            defaults_path: None,
             output_dir: if output_dir.trim().is_empty() {
-                crate::plan::DEFAULT_OUTPUT_DIR.to_string()
+                DEFAULT_OUTPUT_DIR.to_string()
             } else {
                 output_dir.trim().to_string()
             },
@@ -164,6 +290,8 @@ impl App {
             should_quit: false,
             file_list_state: ListState::default(),
             settings_list_state: ListState::default(),
+            picker_list_state: ListState::default(),
+            options_list_state: ListState::default(),
             run_list_state: ListState::default(),
             summary_list_state: ListState::default(),
             jobs: Vec::new(),
@@ -194,7 +322,7 @@ impl App {
         }
 
         app.status = app.ready_status();
-        app.status_kind = if app.has_core_tool_gap() {
+        app.status_kind = if app.has_core_tool_gap() || app.capabilities.encoders.is_empty() {
             StatusKind::Warn
         } else {
             StatusKind::Info
@@ -218,6 +346,8 @@ impl App {
                 "Missing tools: {}. Press ? for details; jobs that need them will fail.",
                 missing.join(", ")
             )
+        } else if self.capabilities.encoders.is_empty() {
+            "FFmpeg reported no video encoders. Press ? for details.".to_string()
         } else if !self.tools.avifenc {
             "Ready. avifenc was not found; AVIF images will use the FFmpeg fallback.".to_string()
         } else {
@@ -231,17 +361,118 @@ impl App {
 
     pub fn options(&self) -> EncodeOptions {
         EncodeOptions {
-            video_profile: VIDEO_PROFILES[self.video_profile_idx],
-            video_crf: self.video_crf,
-            video_max_edge: EDGE_OPTIONS[self.video_edge_idx],
-            image_profile: IMAGE_PROFILES[self.image_profile_idx],
-            image_quality: self.image_quality,
-            image_max_edge: EDGE_OPTIONS[self.image_edge_idx],
-            audio: self.audio,
-            strip_metadata: self.strip_metadata,
-            overwrite: self.overwrite,
+            video: self.video.clone(),
+            image: self.image.clone(),
             output_dir: self.output_dir.clone(),
+            overwrite: self.overwrite,
+            strip_metadata: self.strip_metadata,
         }
+    }
+
+    fn load_saved_video_choices(&mut self) {
+        let Some(path) = &self.defaults_path else {
+            return;
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        if let Ok(saved) = serde_json::from_str::<SavedDefaults>(&text) {
+            self.saved_video_choices = saved;
+        }
+    }
+
+    fn save_video_choices(&self) {
+        let Some(path) = &self.defaults_path else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.saved_video_choices) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    fn remember_video_choice(&mut self) {
+        let Some(choice) = valid_saved_choice(
+            &self.capabilities,
+            &self.video.codec,
+            &self.video.encoder,
+            self.video.device.as_ref(),
+        ) else {
+            return;
+        };
+        self.saved_video_choices
+            .codecs
+            .insert(self.video.codec.clone(), choice);
+        self.save_video_choices();
+    }
+
+    fn apply_saved_video_choice(&mut self, codec: &str) -> bool {
+        let Some(choice) = self.saved_video_choices.codecs.get(codec).cloned() else {
+            return false;
+        };
+        if valid_saved_choice(
+            &self.capabilities,
+            codec,
+            &choice.encoder,
+            choice.device.as_ref(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        self.set_video_encoder(&choice.encoder);
+        if let Some(device) = choice.device {
+            if let Some(current) = self
+                .capabilities
+                .device(device.backend, &device.id)
+                .cloned()
+            {
+                self.video.device = Some(current);
+                self.remember_video_choice();
+            }
+        }
+        true
+    }
+
+    fn ensure_encoder_details(&mut self, name: &str) -> bool {
+        if self.encoder_details.contains_key(name) {
+            return true;
+        }
+        if self.encoder_detail_errors.contains_key(name) {
+            return false;
+        }
+        match self.capabilities.load_encoder_details(name) {
+            Ok(details) => {
+                self.encoder_details.insert(name.to_string(), details);
+                self.encoder_detail_errors.remove(name);
+                true
+            }
+            Err(error) => {
+                self.encoder_detail_errors.insert(name.to_string(), error);
+                false
+            }
+        }
+    }
+
+    pub fn current_encoder_details(&self) -> Option<&EncoderDetails> {
+        self.encoder_details.get(&self.video.encoder)
+    }
+
+    fn software_pixel_formats(&self) -> Vec<String> {
+        let Some(details) = self.current_encoder_details() else {
+            return Vec::new();
+        };
+        details
+            .pixel_formats
+            .iter()
+            .filter(|format| !is_hardware_pixel_format(format))
+            .cloned()
+            .collect()
     }
 
     pub fn handle_event(&mut self, event: Event) {
@@ -249,8 +480,12 @@ impl App {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.handle_key(key);
             }
-            Event::Paste(text) if self.overlay == Overlay::EditOutput => {
-                self.output_input.push_str(&text);
+            Event::Paste(text) => {
+                if matches!(&self.overlay, Overlay::EditOutput) {
+                    self.output_input.push_str(&text);
+                } else if let Overlay::EditOption { input, .. } = &mut self.overlay {
+                    input.push_str(&text);
+                }
             }
             _ => {}
         }
@@ -264,21 +499,30 @@ impl App {
             return;
         }
 
-        match self.overlay {
-            Overlay::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
-                ) {
-                    self.overlay = Overlay::None;
-                }
-                return;
+        if matches!(&self.overlay, Overlay::Help) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.overlay = Overlay::None;
             }
-            Overlay::EditOutput => {
-                self.handle_output_editor(key);
-                return;
-            }
-            Overlay::None => {}
+            return;
+        }
+        if matches!(&self.overlay, Overlay::EditOutput) {
+            self.handle_output_editor(key);
+            return;
+        }
+        if matches!(&self.overlay, Overlay::Picker(_)) {
+            self.handle_picker_key(key);
+            return;
+        }
+        if matches!(&self.overlay, Overlay::EncoderOptions { .. }) {
+            self.handle_encoder_options_key(key);
+            return;
+        }
+        if matches!(&self.overlay, Overlay::EditOption { .. }) {
+            self.handle_option_edit_key(key);
+            return;
         }
 
         match self.screen {
@@ -286,6 +530,197 @@ impl App {
             Screen::Summary => self.handle_summary_key(key),
             Screen::Browser => self.handle_browser_key(key),
         }
+    }
+
+    fn handle_picker_key(&mut self, key: KeyEvent) {
+        let mut state = match std::mem::replace(&mut self.overlay, Overlay::None) {
+            Overlay::Picker(state) => state,
+            other => {
+                self.overlay = other;
+                return;
+            }
+        };
+        let last = state.options.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.cursor = state.cursor.saturating_sub(1);
+                self.overlay = Overlay::Picker(state);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                state.cursor = (state.cursor + 1).min(last);
+                self.overlay = Overlay::Picker(state);
+            }
+            KeyCode::PageUp => {
+                state.cursor = state.cursor.saturating_sub(10);
+                self.overlay = Overlay::Picker(state);
+            }
+            KeyCode::PageDown => {
+                state.cursor = (state.cursor + 10).min(last);
+                self.overlay = Overlay::Picker(state);
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                state.cursor = 0;
+                self.overlay = Overlay::Picker(state);
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                state.cursor = last;
+                self.overlay = Overlay::Picker(state);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Enter => {
+                let setting = state.setting;
+                let (value, enabled) = state
+                    .options
+                    .get(state.cursor)
+                    .map(|option| (option.value.clone(), option.enabled))
+                    .unwrap_or_default();
+                if !enabled {
+                    self.overlay = Overlay::Picker(state);
+                    self.set_status("That option is unavailable.", StatusKind::Warn);
+                    return;
+                }
+                self.apply_option_value(setting, &value);
+            }
+            _ => {
+                self.overlay = Overlay::Picker(state);
+            }
+        }
+    }
+
+    fn handle_encoder_options_key(&mut self, key: KeyEvent) {
+        let mut cursor = match std::mem::replace(&mut self.overlay, Overlay::None) {
+            Overlay::EncoderOptions { cursor } => cursor,
+            other => {
+                self.overlay = other;
+                return;
+            }
+        };
+        let count = self
+            .current_encoder_details()
+            .map(|details| details.options.len())
+            .unwrap_or(0);
+        let last = count.saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                cursor = cursor.saturating_sub(1);
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                cursor = (cursor + 1).min(last);
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::PageUp => {
+                cursor = cursor.saturating_sub(10);
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::PageDown => {
+                cursor = (cursor + 10).min(last);
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                cursor = 0;
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                cursor = last;
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Enter => {
+                let Some(option) = self
+                    .current_encoder_details()
+                    .and_then(|details| details.options.get(cursor))
+                    .cloned()
+                else {
+                    return;
+                };
+                let current = self
+                    .video
+                    .options
+                    .get(&option.name)
+                    .cloned()
+                    .or(option.default.clone())
+                    .unwrap_or_default();
+                self.overlay = Overlay::EditOption {
+                    cursor,
+                    name: option.name,
+                    input: current,
+                    error: None,
+                };
+            }
+            _ => {
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+        }
+    }
+
+    fn handle_option_edit_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                let cursor = match &self.overlay {
+                    Overlay::EditOption { cursor, .. } => *cursor,
+                    _ => 0,
+                };
+                self.overlay = Overlay::EncoderOptions { cursor };
+            }
+            KeyCode::Enter => {
+                let (cursor, name, input) = match &self.overlay {
+                    Overlay::EditOption {
+                        cursor,
+                        name,
+                        input,
+                        ..
+                    } => (*cursor, name.clone(), input.trim().to_string()),
+                    _ => return,
+                };
+                if input.is_empty() {
+                    self.video.options.remove(&name);
+                    self.overlay = Overlay::EncoderOptions { cursor };
+                    return;
+                }
+                match self.validate_encoder_option(&name, &input) {
+                    Ok(()) => {
+                        self.video.options.insert(name, input);
+                        self.overlay = Overlay::EncoderOptions { cursor };
+                    }
+                    Err(error) => {
+                        if let Overlay::EditOption {
+                            error: error_slot, ..
+                        } = &mut self.overlay
+                        {
+                            *error_slot = Some(error);
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if let Overlay::EditOption { input, .. } = &mut self.overlay {
+                    input.pop();
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Overlay::EditOption { input, .. } = &mut self.overlay {
+                    input.clear();
+                }
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                if let Overlay::EditOption { input, .. } = &mut self.overlay {
+                    input.push(character);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_encoder_option(&self, name: &str, value: &str) -> Result<(), String> {
+        let Some(option) = self
+            .current_encoder_details()
+            .and_then(|details| details.options.iter().find(|option| option.name == name))
+            .cloned()
+        else {
+            return Err(format!("option {name} is no longer available"));
+        };
+        validate_option_value(&option, value)
     }
 
     fn handle_output_editor(&mut self, key: KeyEvent) {
@@ -419,22 +854,11 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.move_setting_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_setting_cursor(1),
-            KeyCode::Left | KeyCode::Char('h') => self.adjust_setting(-1, false),
-            KeyCode::Right | KeyCode::Char('l') => self.adjust_setting(1, false),
-            KeyCode::PageUp => self.adjust_setting(-1, true),
-            KeyCode::PageDown => self.adjust_setting(1, true),
-            KeyCode::Enter => match self.setting_cursor {
-                7 => self.open_output_editor(),
-                8 => self.overwrite = !self.overwrite,
-                9 => self.strip_metadata = !self.strip_metadata,
-                _ => self.adjust_setting(1, false),
-            },
-            KeyCode::Char(' ') => match self.setting_cursor {
-                7 => self.open_output_editor(),
-                8 => self.overwrite = !self.overwrite,
-                9 => self.strip_metadata = !self.strip_metadata,
-                _ => self.adjust_setting(1, false),
-            },
+            KeyCode::Left | KeyCode::Char('h') => self.adjust_image_quality(-1, false),
+            KeyCode::Right | KeyCode::Char('l') => self.adjust_image_quality(1, false),
+            KeyCode::PageUp => self.adjust_image_quality(-1, true),
+            KeyCode::PageDown => self.adjust_image_quality(1, true),
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate_setting(),
             _ => {}
         }
     }
@@ -468,7 +892,7 @@ impl App {
     }
 
     fn move_setting_cursor(&mut self, delta: i32) {
-        let last = 9i32;
+        let last = SETTINGS.len().saturating_sub(1) as i32;
         self.setting_cursor = (self.setting_cursor as i32 + delta).clamp(0, last) as usize;
     }
 
@@ -600,51 +1024,732 @@ impl App {
         }
     }
 
-    fn adjust_setting(&mut self, direction: i32, coarse: bool) {
-        if direction == 0 {
+    fn adjust_image_quality(&mut self, direction: i32, coarse: bool) {
+        if self.image.lossless() || direction == 0 {
             return;
         }
         let step = if coarse { 5 } else { 1 };
+        self.image.quality = step_value(
+            self.image.quality,
+            direction,
+            step,
+            MIN_IMAGE_QUALITY,
+            MAX_IMAGE_QUALITY,
+        );
+    }
 
-        match self.setting_cursor {
-            0 => {
-                self.video_profile_idx =
-                    cycle(self.video_profile_idx, VIDEO_PROFILES.len(), direction);
-                self.video_crf = VIDEO_PROFILES[self.video_profile_idx].default_crf;
+    fn activate_setting(&mut self) {
+        let setting = SETTINGS[self.setting_cursor];
+        match setting {
+            Setting::VideoCodec
+            | Setting::VideoEncoder
+            | Setting::PipelineDevice
+            | Setting::Decode
+            | Setting::Scale
+            | Setting::MaxEdge
+            | Setting::PixelFormat
+            | Setting::Container
+            | Setting::Audio
+            | Setting::ImageFormat
+            | Setting::ImageMaxEdge => self.open_value_picker(setting),
+            Setting::EncoderOptions => self.open_encoder_options(),
+            Setting::ImageQuality => self.set_status(
+                "Change image quality with ←/→ (or PgUp/PgDn for ±5).",
+                StatusKind::Info,
+            ),
+            Setting::OutputFolder => self.open_output_editor(),
+            Setting::Overwrite => self.overwrite = !self.overwrite,
+            Setting::StripMetadata => self.strip_metadata = !self.strip_metadata,
+        }
+    }
+
+    fn open_value_picker(&mut self, setting: Setting) {
+        if setting == Setting::PipelineDevice && !self.video.is_hardware(&self.capabilities) {
+            self.set_status(
+                "Software encoders have no hardware pipeline device.",
+                StatusKind::Info,
+            );
+            return;
+        }
+        if setting == Setting::PixelFormat && self.video.uses_hardware_frames(&self.capabilities) {
+            self.set_status(
+                "The hardware frames pipeline determines the pixel format.",
+                StatusKind::Info,
+            );
+            return;
+        }
+        if setting == Setting::PixelFormat {
+            let name = self.video.encoder.clone();
+            if !self.ensure_encoder_details(&name) {
+                let error = self
+                    .encoder_detail_errors
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| "encoder options could not be loaded".to_string());
+                self.set_status(error, StatusKind::Error);
+                return;
             }
-            1 => {
-                self.video_crf = step_value(self.video_crf, direction, step, 0, MAX_CRF);
+        }
+
+        match self.picker_data(setting) {
+            Ok((title, options)) => {
+                if options.is_empty() {
+                    self.set_status("No options are available for this field.", StatusKind::Warn);
+                    return;
+                }
+                let current = self.current_picker_value(setting);
+                let cursor = options
+                    .iter()
+                    .position(|option| option.value == current)
+                    .unwrap_or(0);
+                self.overlay = Overlay::Picker(PickerState {
+                    title: title.to_string(),
+                    setting,
+                    options,
+                    cursor,
+                });
             }
-            2 => {
-                self.video_edge_idx = cycle(self.video_edge_idx, EDGE_OPTIONS.len(), direction);
+            Err(error) => self.set_status(error, StatusKind::Error),
+        }
+    }
+
+    fn picker_data(&self, setting: Setting) -> Result<(&'static str, Vec<PickerOption>), String> {
+        let mut options = Vec::new();
+        match setting {
+            Setting::VideoCodec => {
+                for codec in self.capabilities.codecs() {
+                    let count = self.capabilities.encoders_for_codec(&codec).len();
+                    options.push(PickerOption {
+                        label: codec_label(&codec),
+                        detail: format!("{count} encoder(s)"),
+                        value: codec,
+                        enabled: true,
+                    });
+                }
+                Ok(("Video codec", options))
             }
-            3 => {
-                self.image_profile_idx =
-                    cycle(self.image_profile_idx, IMAGE_PROFILES.len(), direction);
-                self.image_quality = IMAGE_PROFILES[self.image_profile_idx].default_quality;
+            Setting::VideoEncoder => {
+                if self.video.codec.is_empty() {
+                    return Err("No video codec is selected.".to_string());
+                }
+                for encoder in self.capabilities.encoders_for_codec(&self.video.codec) {
+                    let enabled = !encoder.backend.is_hardware()
+                        || !self
+                            .capabilities
+                            .devices_for_backend(encoder.backend)
+                            .is_empty();
+                    options.push(PickerOption {
+                        label: encoder.name.clone(),
+                        detail: format!("{} · {}", encoder.backend.label(), encoder.description),
+                        value: encoder.name.clone(),
+                        enabled,
+                    });
+                }
+                Ok(("Video encoder", options))
             }
-            4 => {
-                if !IMAGE_PROFILES[self.image_profile_idx].lossless {
-                    self.image_quality = step_value(
-                        self.image_quality,
-                        direction,
-                        step,
-                        MIN_IMAGE_QUALITY,
-                        MAX_IMAGE_QUALITY,
-                    );
+            Setting::PipelineDevice => {
+                let Some(backend) = self.video.backend(&self.capabilities) else {
+                    return Err("No video encoder is selected.".to_string());
+                };
+                for device in self.capabilities.devices_for_backend(backend) {
+                    options.push(PickerOption {
+                        label: device.label.clone(),
+                        detail: device.detail.clone(),
+                        value: encode_device(device),
+                        enabled: true,
+                    });
+                }
+                Ok(("Pipeline device", options))
+            }
+            Setting::Decode | Setting::Scale => {
+                options.push(PickerOption {
+                    label: "software".to_string(),
+                    detail: "CPU decode/scale stage".to_string(),
+                    value: "software".to_string(),
+                    enabled: true,
+                });
+                let decode = setting == Setting::Decode;
+                let supported = if decode {
+                    self.video.supports_hardware_decode(&self.capabilities)
+                } else {
+                    self.video.supports_hardware_scale(&self.capabilities)
+                };
+                if let Some(backend) = self.video.backend(&self.capabilities) {
+                    if backend.is_hardware() {
+                        let detail = if supported {
+                            format!("{} device stage", backend.label())
+                        } else if !backend.supports_hardware_stages() {
+                            format!(
+                                "Hardware {} is not wired for {} in this build",
+                                if decode { "decode" } else { "scaling" },
+                                backend.label()
+                            )
+                        } else if decode {
+                            format!(
+                                "FFmpeg reports no usable {} hardware decoder for the selected device",
+                                backend.label()
+                            )
+                        } else if backend.hardware_scale_filter().is_none() {
+                            format!(
+                                "{} exposes no FFmpeg hardware scaling filter",
+                                backend.label()
+                            )
+                        } else {
+                            format!(
+                                "FFmpeg reports no usable {} hardware scaling filter for the selected device",
+                                backend.label()
+                            )
+                        };
+                        options.push(PickerOption {
+                            label: "hardware".to_string(),
+                            detail,
+                            value: "hardware".to_string(),
+                            enabled: supported,
+                        });
+                    }
+                }
+                Ok((if decode { "Decode" } else { "Scale" }, options))
+            }
+            Setting::MaxEdge | Setting::ImageMaxEdge => {
+                for edge in EDGE_OPTIONS {
+                    options.push(PickerOption {
+                        label: compact_edge(edge),
+                        detail: if edge.is_some() {
+                            "Longest edge is capped; never upscaled".to_string()
+                        } else {
+                            "Keep the source dimensions".to_string()
+                        },
+                        value: edge.map(|value| value.to_string()).unwrap_or_default(),
+                        enabled: true,
+                    });
+                }
+                Ok((
+                    if setting == Setting::MaxEdge {
+                        "Video max edge"
+                    } else {
+                        "Image max edge"
+                    },
+                    options,
+                ))
+            }
+            Setting::PixelFormat => {
+                options.push(PickerOption {
+                    label: "auto".to_string(),
+                    detail: "Encoder default".to_string(),
+                    value: String::new(),
+                    enabled: true,
+                });
+                for format in self.software_pixel_formats() {
+                    options.push(PickerOption {
+                        label: format.clone(),
+                        detail: "FFmpeg supported pixel format".to_string(),
+                        value: format,
+                        enabled: true,
+                    });
+                }
+                Ok(("Pixel format", options))
+            }
+            Setting::Container => {
+                for container in &self.capabilities.containers {
+                    options.push(PickerOption {
+                        label: container.label.clone(),
+                        detail: format!(
+                            "FFmpeg muxer {} · .{}",
+                            container.muxer, container.extension
+                        ),
+                        value: container.muxer.clone(),
+                        enabled: true,
+                    });
+                }
+                Ok(("Container", options))
+            }
+            Setting::Audio => {
+                for mode in AUDIO_MODES {
+                    let enabled = mode.supported_in_container(&self.video.container);
+                    options.push(PickerOption {
+                        label: mode.label().to_string(),
+                        detail: if enabled {
+                            mode.description().to_string()
+                        } else {
+                            format!(
+                                "Not supported in {}. {}",
+                                self.video.container,
+                                mode.description()
+                            )
+                        },
+                        value: mode.label().to_string(),
+                        enabled,
+                    });
+                }
+                Ok(("Audio", options))
+            }
+            Setting::ImageFormat => {
+                for format in IMAGE_FORMATS {
+                    options.push(PickerOption {
+                        label: format.label.to_string(),
+                        detail: format!(".{}", format.extension),
+                        value: format.extension.to_string(),
+                        enabled: true,
+                    });
+                }
+                Ok(("Image format", options))
+            }
+            _ => Err("This setting has no picker.".to_string()),
+        }
+    }
+
+    fn current_picker_value(&self, setting: Setting) -> String {
+        match setting {
+            Setting::VideoCodec => self.video.codec.clone(),
+            Setting::VideoEncoder => self.video.encoder.clone(),
+            Setting::PipelineDevice => self
+                .video
+                .device
+                .as_ref()
+                .map(encode_device)
+                .unwrap_or_default(),
+            Setting::Decode => {
+                if self.video.decode_hw {
+                    "hardware".to_string()
+                } else {
+                    "software".to_string()
                 }
             }
-            5 => {
-                self.image_edge_idx = cycle(self.image_edge_idx, EDGE_OPTIONS.len(), direction);
+            Setting::Scale => {
+                if self.video.scale_hw {
+                    "hardware".to_string()
+                } else {
+                    "software".to_string()
+                }
             }
-            6 => {
-                let index = AUDIO_MODES
+            Setting::MaxEdge => self
+                .video
+                .max_edge
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            Setting::PixelFormat => self.video.pixel_format.clone().unwrap_or_default(),
+            Setting::Container => self.video.container.clone(),
+            Setting::Audio => self.video.audio.label().to_string(),
+            Setting::ImageFormat => self.image.format.info().extension.to_string(),
+            Setting::ImageMaxEdge => self
+                .image
+                .max_edge
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    fn apply_option_value(&mut self, setting: Setting, value: &str) {
+        match setting {
+            Setting::VideoCodec => self.set_video_codec(value),
+            Setting::VideoEncoder => self.set_video_encoder(value),
+            Setting::PipelineDevice => self.set_video_device(value),
+            Setting::Decode => {
+                let hardware = value == "hardware";
+                if hardware && !self.video.supports_hardware_decode(&self.capabilities) {
+                    self.set_status(
+                        "Hardware decoding is not available for the selected encoder/device.",
+                        StatusKind::Warn,
+                    );
+                    return;
+                }
+                self.video.decode_hw = hardware;
+            }
+            Setting::Scale => {
+                let hardware = value == "hardware";
+                if hardware && self.video.max_edge.is_none() {
+                    self.set_status(
+                        "Set a video max edge before selecting hardware scaling.",
+                        StatusKind::Warn,
+                    );
+                    return;
+                }
+                if hardware && !self.video.supports_hardware_scale(&self.capabilities) {
+                    self.set_status(
+                        "Hardware scaling is not available for the selected encoder/device.",
+                        StatusKind::Warn,
+                    );
+                    return;
+                }
+                self.video.scale_hw = hardware;
+            }
+            Setting::MaxEdge => {
+                self.video.max_edge = parse_edge(value);
+                if self.video.max_edge.is_none() {
+                    self.video.scale_hw = false;
+                }
+            }
+            Setting::PixelFormat => {
+                self.video.pixel_format = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
+            }
+            Setting::Container => {
+                if let Some(container) = self.capabilities.container(value).cloned() {
+                    self.video.container = container.muxer;
+                    self.video.container_extension = container.extension;
+                    if !self
+                        .video
+                        .audio
+                        .supported_in_container(&self.video.container)
+                    {
+                        self.set_status(
+                            format!(
+                                "Audio {} is not supported in {}; choose a compatible audio mode.",
+                                self.video.audio.label(),
+                                self.video.container
+                            ),
+                            StatusKind::Warn,
+                        );
+                    }
+                }
+            }
+            Setting::Audio => {
+                if let Some(mode) = AUDIO_MODES
                     .iter()
-                    .position(|mode| *mode == self.audio)
-                    .unwrap_or(0);
-                self.audio = AUDIO_MODES[cycle(index, AUDIO_MODES.len(), direction)];
+                    .find(|mode| mode.label().eq_ignore_ascii_case(value))
+                {
+                    self.video.audio = *mode;
+                }
+            }
+            Setting::ImageFormat => {
+                if let Some(format) = IMAGE_FORMATS
+                    .iter()
+                    .find(|format| format.extension == value)
+                {
+                    self.image.format = format.kind;
+                    self.image.quality = format.default_quality;
+                }
+            }
+            Setting::ImageMaxEdge => {
+                self.image.max_edge = parse_edge(value);
             }
             _ => {}
+        }
+    }
+
+    fn set_video_codec(&mut self, codec: &str) {
+        if codec == self.video.codec {
+            return;
+        }
+        if self.apply_saved_video_choice(codec) {
+            return;
+        }
+        let encoders = self.capabilities.encoders_for_codec(codec);
+        if encoders.is_empty() {
+            self.set_status(
+                format!("No encoders available for codec {codec}."),
+                StatusKind::Warn,
+            );
+            return;
+        }
+        let previous_backend = self
+            .capabilities
+            .encoder(&self.video.encoder)
+            .map(|encoder| encoder.backend);
+        let choice = previous_backend
+            .and_then(|backend| encoders.iter().find(|encoder| encoder.backend == backend))
+            .or_else(|| {
+                encoders
+                    .iter()
+                    .find(|encoder| encoder.backend == Backend::Software)
+            })
+            .or_else(|| encoders.first())
+            .map(|encoder| encoder.name.clone());
+        if let Some(choice) = choice {
+            self.set_video_encoder(&choice);
+        }
+    }
+
+    fn set_video_encoder(&mut self, name: &str) {
+        if name == self.video.encoder {
+            return;
+        }
+        let Some(encoder) = self.capabilities.encoder(name).cloned() else {
+            self.set_status(
+                format!("Encoder {name} is not available."),
+                StatusKind::Warn,
+            );
+            return;
+        };
+        let keep_device = if encoder.backend.is_hardware() {
+            self.video
+                .device
+                .as_ref()
+                .filter(|device| {
+                    device.backend == encoder.backend
+                        && self
+                            .capabilities
+                            .device(device.backend, &device.id)
+                            .is_some()
+                })
+                .cloned()
+        } else {
+            None
+        };
+
+        self.video.codec = encoder.codec.clone();
+        self.video.encoder = encoder.name.clone();
+        self.video.options.clear();
+        self.video.pixel_format = None;
+        self.video.decode_hw = false;
+        self.video.scale_hw = false;
+
+        if encoder.backend.is_hardware() {
+            self.video.device = keep_device.or_else(|| {
+                self.capabilities
+                    .devices_for_backend(encoder.backend)
+                    .into_iter()
+                    .next()
+                    .cloned()
+            });
+            if self.video.device.is_none() {
+                self.set_status(
+                    format!(
+                        "No {} device is available for {name}.",
+                        encoder.backend.label()
+                    ),
+                    StatusKind::Warn,
+                );
+            }
+        } else {
+            self.video.device = None;
+        }
+        self.remember_video_choice();
+    }
+
+    fn set_video_device(&mut self, value: &str) {
+        let Some((backend_id, id)) = value.split_once('|') else {
+            return;
+        };
+        let Some(backend) = backend_from_id(backend_id) else {
+            return;
+        };
+        if self.video.backend(&self.capabilities) != Some(backend) {
+            self.set_status(
+                "The selected device does not match the encoder backend.",
+                StatusKind::Warn,
+            );
+            return;
+        }
+        if let Some(device) = self.capabilities.device(backend, id).cloned() {
+            self.video.device = Some(device);
+            self.remember_video_choice();
+        } else {
+            self.set_status(
+                "That pipeline device is no longer available.",
+                StatusKind::Warn,
+            );
+        }
+    }
+
+    fn open_encoder_options(&mut self) {
+        let name = self.video.encoder.clone();
+        if name.is_empty() {
+            self.set_status("No video encoder is selected.", StatusKind::Warn);
+            return;
+        }
+        if !self.ensure_encoder_details(&name) {
+            let error = self
+                .encoder_detail_errors
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| "encoder options could not be loaded".to_string());
+            self.set_status(error, StatusKind::Error);
+            return;
+        }
+        if self
+            .current_encoder_details()
+            .map(|details| details.options.is_empty())
+            .unwrap_or(true)
+        {
+            self.set_status(
+                format!("FFmpeg reports no configurable options for {name}."),
+                StatusKind::Warn,
+            );
+            return;
+        }
+        self.overlay = Overlay::EncoderOptions { cursor: 0 };
+    }
+
+    pub fn setting_value(&self, setting: Setting) -> String {
+        match setting {
+            Setting::VideoCodec => codec_label(&self.video.codec),
+            Setting::VideoEncoder => self.video.encoder.clone(),
+            Setting::PipelineDevice => self.video.describe_device(),
+            Setting::Decode => {
+                if self.video.decode_hw {
+                    "hardware".to_string()
+                } else {
+                    "software".to_string()
+                }
+            }
+            Setting::Scale => {
+                if self.video.scale_hw {
+                    "hardware".to_string()
+                } else {
+                    "software".to_string()
+                }
+            }
+            Setting::MaxEdge => compact_edge(self.video.max_edge),
+            Setting::PixelFormat => {
+                if self.video.uses_hardware_frames(&self.capabilities) {
+                    "hardware frames".to_string()
+                } else {
+                    self.video
+                        .pixel_format
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_string())
+                }
+            }
+            Setting::EncoderOptions => {
+                let count = self.video.options.len();
+                if count == 0 {
+                    "defaults".to_string()
+                } else {
+                    format!("{count} set")
+                }
+            }
+            Setting::Container => self
+                .capabilities
+                .container(&self.video.container)
+                .map(|container| container.label.clone())
+                .unwrap_or_else(|| self.video.container.clone()),
+            Setting::Audio => self.video.audio.label().to_string(),
+            Setting::ImageFormat => self.image.format.info().label.to_string(),
+            Setting::ImageQuality => {
+                if self.image.lossless() {
+                    "lossless".to_string()
+                } else {
+                    self.image.quality.to_string()
+                }
+            }
+            Setting::ImageMaxEdge => compact_edge(self.image.max_edge),
+            Setting::OutputFolder => self.output_dir.clone(),
+            Setting::Overwrite => yes_no(self.overwrite),
+            Setting::StripMetadata => yes_no(self.strip_metadata),
+        }
+    }
+
+    pub fn setting_detail(&self, setting: Setting) -> String {
+        match setting {
+            Setting::VideoCodec => format!(
+                "Output codec. The selected encoder {} produces {}.",
+                self.video.encoder,
+                codec_label(&self.video.codec)
+            ),
+            Setting::VideoEncoder => {
+                let backend = self
+                    .capabilities
+                    .encoder(&self.video.encoder)
+                    .map(|encoder| encoder.backend.label())
+                    .unwrap_or("unknown");
+                format!(
+                    "FFmpeg encoder {}. Backend: {backend}. Encoder-specific parameters are under Encoder options.",
+                    self.video.encoder
+                )
+            }
+            Setting::PipelineDevice => {
+                if let Some(device) = &self.video.device {
+                    if device.detail.is_empty() {
+                        device.label.clone()
+                    } else {
+                        format!("{} · {}", device.label, device.detail)
+                    }
+                } else {
+                    "No hardware pipeline device. Software encoders use CPU stages only."
+                        .to_string()
+                }
+            }
+            Setting::Decode => {
+                let Some(backend) = self.video.backend(&self.capabilities) else {
+                    return "No encoder selected.".to_string();
+                };
+                if self.video.supports_hardware_decode(&self.capabilities) {
+                    format!(
+                        "Decode stage. Software decoding or {backend} hardware decoding with the selected device.",
+                        backend = backend.label()
+                    )
+                } else {
+                    "Decode stage. Hardware decoding is unavailable for this encoder/device."
+                        .to_string()
+                }
+            }
+            Setting::Scale => {
+                if self.video.supports_hardware_scale(&self.capabilities) {
+                    "Scale stage. Software scaling or the selected device's hardware scaler. Requires a video max edge."
+                        .to_string()
+                } else {
+                    "Scale stage. Hardware scaling is unavailable for this encoder/device."
+                        .to_string()
+                }
+            }
+            Setting::MaxEdge => "Caps the longest edge. Frames are never upscaled; software scaling keeps even dimensions."
+                .to_string(),
+            Setting::PixelFormat => {
+                if self.video.uses_hardware_frames(&self.capabilities) {
+                    "Pixel format is determined by the hardware frames pipeline.".to_string()
+                } else {
+                    "FFmpeg encoder pixel format. Auto leaves the encoder default.".to_string()
+                }
+            }
+            Setting::EncoderOptions => {
+                if let Some(details) = self.current_encoder_details() {
+                    format!(
+                        "FFmpeg encoder options for {}: {} available, {} set. Managed device fields are not shown here.",
+                        self.video.encoder,
+                        details.options.len(),
+                        self.video.options.len()
+                    )
+                } else {
+                    format!(
+                        "Open the encoder options editor to query FFmpeg for {} parameters.",
+                        self.video.encoder
+                    )
+                }
+            }
+            Setting::Container => {
+                if let Some(container) = self.capabilities.container(&self.video.container) {
+                    format!(
+                        "FFmpeg muxer {} · extension .{}",
+                        container.muxer, container.extension
+                    )
+                } else {
+                    "No container selected.".to_string()
+                }
+            }
+            Setting::Audio => self.video.audio.description().to_string(),
+            Setting::ImageFormat => {
+                format!(
+                    "Image format {}. Extension .{}.",
+                    self.image.format.info().label,
+                    self.image.format.info().extension
+                )
+            }
+            Setting::ImageQuality => {
+                if self.image.lossless() {
+                    "PNG is lossless; quality is not used.".to_string()
+                } else {
+                    "1–100; numeric quality value passed to the selected image encoder.".to_string()
+                }
+            }
+            Setting::ImageMaxEdge => "Caps the longest image edge. Images are never upscaled."
+                .to_string(),
+            Setting::OutputFolder => {
+                "Relative folders are created inside each source file's folder; absolute paths are used as-is."
+                    .to_string()
+            }
+            Setting::Overwrite => {
+                "Replace existing output files. Source files are never overwritten; finished encodes are moved into place only after success."
+                    .to_string()
+            }
+            Setting::StripMetadata => {
+                "Remove EXIF, GPS, timestamps and other tags. Rotation is applied first so pictures stay upright."
+                    .to_string()
+            }
         }
     }
 
@@ -663,6 +1768,14 @@ impl App {
             self.set_status(
                 "Nothing selected. Use Space to check files.",
                 StatusKind::Warn,
+            );
+            return;
+        }
+
+        if let Err(error) = self.video.validate_static(&self.capabilities) {
+            self.set_status(
+                format!("Video settings invalid: {error}"),
+                StatusKind::Error,
             );
             return;
         }
@@ -879,7 +1992,7 @@ impl App {
                 source: job.source.clone(),
                 target: Some(job.target.clone()),
                 status,
-                profile: Some(job.profile_label().to_string()),
+                output_label: Some(job.output_label().to_string()),
                 input_bytes: outcome.map(|outcome| outcome.input_bytes).unwrap_or(0),
                 output_bytes,
                 elapsed: outcome.map(|outcome| outcome.elapsed),
@@ -895,7 +2008,7 @@ impl App {
                 source: skipped.source.clone(),
                 target: skipped.target.clone(),
                 status: SummaryStatus::Skipped,
-                profile: skipped
+                output_label: skipped
                     .target
                     .as_ref()
                     .and_then(|target| target.extension())
@@ -989,6 +2102,130 @@ impl App {
     }
 }
 
+fn default_defaults_path() -> Option<PathBuf> {
+    if let Some(directory) = env::var_os("MEDIAMILL_CONFIG_DIR") {
+        return Some(PathBuf::from(directory).join("defaults.json"));
+    }
+    if let Some(directory) = env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(directory).join("mediamill/defaults.json"));
+    }
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mediamill/defaults.json"))
+}
+
+fn valid_saved_choice(
+    capabilities: &Capabilities,
+    codec: &str,
+    encoder_name: &str,
+    device: Option<&PipelineDevice>,
+) -> Option<SavedCodecChoice> {
+    let encoder = capabilities.encoder(encoder_name)?;
+    if encoder.codec != codec {
+        return None;
+    }
+    if encoder.backend.is_hardware() {
+        let device = device?;
+        if device.backend != encoder.backend
+            || capabilities.device(device.backend, &device.id).is_none()
+        {
+            return None;
+        }
+    } else if device.is_some() {
+        return None;
+    }
+    Some(SavedCodecChoice {
+        encoder: encoder_name.to_string(),
+        device: device.cloned(),
+    })
+}
+
+fn compact_edge(edge: Option<u32>) -> String {
+    match edge {
+        None => "Original".to_string(),
+        Some(value) => format!("{value} px"),
+    }
+}
+
+fn yes_no(value: bool) -> String {
+    if value { "On" } else { "Off" }.to_string()
+}
+
+fn encode_device(device: &PipelineDevice) -> String {
+    format!("{}|{}", device.backend.id(), device.id)
+}
+
+fn backend_from_id(id: &str) -> Option<Backend> {
+    Backend::HARDWARE
+        .iter()
+        .copied()
+        .find(|backend| backend.id() == id)
+}
+
+fn parse_edge(value: &str) -> Option<u32> {
+    if value.is_empty() {
+        None
+    } else {
+        value.parse::<u32>().ok()
+    }
+}
+
+fn is_hardware_pixel_format(format: &str) -> bool {
+    matches!(
+        format,
+        "cuda"
+            | "cuarray"
+            | "vaapi"
+            | "qsv"
+            | "amf"
+            | "vulkan"
+            | "d3d11"
+            | "d3d11va"
+            | "dxva2"
+            | "dxva2_vld"
+            | "vdpau"
+            | "videotoolbox"
+            | "videotoolbox_vld"
+    )
+}
+
+fn validate_option_value(option: &EncoderOption, value: &str) -> Result<(), String> {
+    let type_name = option.type_name.to_ascii_lowercase();
+    let choice_match = option.choices.iter().any(|choice| {
+        choice.name.eq_ignore_ascii_case(value) || choice.value.eq_ignore_ascii_case(value)
+    });
+
+    if type_name.contains("bool") {
+        let lowered = value.to_ascii_lowercase();
+        if matches!(lowered.as_str(), "0" | "1" | "true" | "false" | "auto") {
+            return Ok(());
+        }
+        return Err("expected a boolean value (0, 1, true, false, auto)".to_string());
+    }
+
+    if type_name.contains("int") || type_name.contains("float") {
+        if let Ok(parsed) = value.parse::<f64>() {
+            if let Some((min, max)) = option.range {
+                if !(min..=max).contains(&parsed) {
+                    return Err(format!("value must be between {min} and {max}"));
+                }
+            }
+            return Ok(());
+        }
+        if choice_match || option.choices.is_empty() {
+            return Ok(());
+        }
+        let choices = option
+            .choices
+            .iter()
+            .take(6)
+            .map(|choice| choice.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("expected a number or one of: {choices}"));
+    }
+
+    Ok(())
+}
+
 fn read_entries(directory: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
 
@@ -1046,14 +2283,6 @@ fn read_entries(directory: &Path, show_hidden: bool) -> std::io::Result<Vec<Entr
     Ok(entries)
 }
 
-fn cycle(index: usize, length: usize, direction: i32) -> usize {
-    if length == 0 {
-        return 0;
-    }
-    let length = length as i32;
-    (index as i32 + direction).rem_euclid(length) as usize
-}
-
 fn step_value(value: u8, direction: i32, step: i32, min: u8, max: u8) -> u8 {
     (value as i32 + direction * step).clamp(min as i32, max as i32) as u8
 }
@@ -1073,55 +2302,198 @@ pub fn format_duration(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capabilities::{Backend, Capabilities};
+    use crate::config::ImageFormatKind;
     use tempfile::tempdir;
 
-    #[test]
-    fn cycles_profiles_and_clamps_quality_values() {
+    fn test_app() -> (tempfile::TempDir, App) {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("clip.mp4"), b"video").unwrap();
         fs::write(temp.path().join("photo.png"), b"image").unwrap();
-        let mut app = App::new(
+        let app = App::new_with_capabilities(
             temp.path().to_path_buf(),
             None,
             "out".to_string(),
             false,
             false,
+            Capabilities::fixture(),
         )
         .unwrap();
+        (temp, app)
+    }
 
-        app.setting_cursor = 0;
-        app.adjust_setting(1, false);
-        assert_eq!(app.video_profile_idx, 1);
-        assert_eq!(app.video_crf, VIDEO_PROFILES[1].default_crf);
+    #[test]
+    fn hardware_encoder_selection_tracks_backend_device_and_stages() {
+        let (_temp, mut app) = test_app();
+        assert_eq!(app.video.encoder, "libsvtav1");
+        assert_eq!(app.video.device, None);
+        assert!(!app.video.supports_hardware_decode(&app.capabilities));
 
-        app.setting_cursor = 1;
-        for _ in 0..21 {
-            app.adjust_setting(1, false);
-        }
-        assert_eq!(app.video_crf, MAX_CRF);
-        app.adjust_setting(-1, true);
-        assert_eq!(app.video_crf, MAX_CRF.saturating_sub(5));
+        app.apply_option_value(Setting::VideoEncoder, "av1_nvenc");
+        assert_eq!(app.video.encoder, "av1_nvenc");
+        assert_eq!(app.video.codec, "av1");
+        let device = app.video.device.clone().expect("NVENC device");
+        assert_eq!(device.backend, Backend::Nvenc);
+        assert_eq!(device.id, "0");
+        assert!(app.video.supports_hardware_decode(&app.capabilities));
+        assert!(app.video.supports_hardware_scale(&app.capabilities));
+        assert_eq!(app.setting_value(Setting::PixelFormat), "auto");
 
-        app.setting_cursor = 3;
-        app.adjust_setting(1, false);
-        app.adjust_setting(1, false);
-        app.adjust_setting(1, false);
-        assert_eq!(app.image_profile_idx, 3);
-        assert_eq!(app.image_quality, IMAGE_PROFILES[3].default_quality);
-        assert!(IMAGE_PROFILES[3].lossless);
+        app.apply_option_value(Setting::Scale, "hardware");
+        assert!(!app.video.scale_hw, "scaling needs a max edge first");
+        app.apply_option_value(Setting::MaxEdge, "1080");
+        app.apply_option_value(Setting::Scale, "hardware");
+        assert!(app.video.scale_hw);
+        app.apply_option_value(Setting::Decode, "hardware");
+        assert!(app.video.decode_hw);
+        assert_eq!(app.setting_value(Setting::PixelFormat), "hardware frames");
 
-        app.setting_cursor = 4;
-        let before = app.image_quality;
-        app.adjust_setting(1, true);
-        assert_eq!(
-            app.image_quality, before,
-            "lossless profiles ignore quality"
+        app.apply_option_value(Setting::MaxEdge, "");
+        assert_eq!(app.video.max_edge, None);
+        assert!(
+            !app.video.scale_hw,
+            "removing the max edge disables scaling"
         );
 
-        app.setting_cursor = 6;
-        app.adjust_setting(-1, false);
-        assert_eq!(app.audio, AudioMode::Mute);
-        assert_eq!(app.audio.label(), "Mute");
+        app.apply_option_value(Setting::VideoCodec, "h264");
+        assert_eq!(app.video.encoder, "h264_nvenc");
+        let device = app.video.device.clone().expect("NVENC device retained");
+        assert_eq!(device.backend, Backend::Nvenc);
+
+        app.apply_option_value(Setting::VideoEncoder, "libx264");
+        assert_eq!(app.video.encoder, "libx264");
+        assert_eq!(app.video.device, None);
+        assert!(!app.video.decode_hw);
+        assert!(!app.video.scale_hw);
+    }
+
+    #[test]
+    fn unwired_hardware_stages_are_listed_but_disabled() {
+        let (_temp, mut app) = test_app();
+        app.apply_option_value(Setting::VideoEncoder, "h264_qsv");
+        assert!(!app.video.supports_hardware_decode(&app.capabilities));
+        let (_, options) = app.picker_data(Setting::Decode).unwrap();
+        let hardware = options
+            .iter()
+            .find(|option| option.value == "hardware")
+            .expect("hardware option is listed");
+        assert!(!hardware.enabled);
+        assert!(hardware.detail.contains("not wired"), "{}", hardware.detail);
+    }
+
+    #[test]
+    fn codec_selection_prefers_a_software_encoder_when_previous_was_software() {
+        let (_temp, mut app) = test_app();
+        app.apply_option_value(Setting::VideoCodec, "h264");
+        assert_eq!(app.video.encoder, "libx264");
+        assert_eq!(app.video.device, None);
+    }
+
+    #[test]
+    fn image_quality_steps_and_lossless_formats() {
+        let (_temp, mut app) = test_app();
+        assert_eq!(app.image.format, ImageFormatKind::Avif);
+        let before = app.image.quality;
+        app.adjust_image_quality(1, true);
+        assert_eq!(
+            app.image.quality,
+            before.saturating_add(5).min(MAX_IMAGE_QUALITY)
+        );
+
+        app.apply_option_value(Setting::ImageFormat, "png");
+        assert!(app.image.lossless());
+        assert_eq!(
+            app.image.quality,
+            ImageFormatKind::Png.info().default_quality
+        );
+        let before = app.image.quality;
+        app.adjust_image_quality(1, true);
+        assert_eq!(app.image.quality, before, "PNG quality is immutable");
+        assert_eq!(app.setting_value(Setting::ImageQuality), "lossless");
+    }
+
+    #[test]
+    fn reselecting_the_current_codec_or_encoder_is_a_noop() {
+        let (_temp, mut app) = test_app();
+        app.apply_option_value(Setting::VideoEncoder, "av1_nvenc");
+        app.video.options.insert("cq".to_string(), "19".to_string());
+        app.video.scale_hw = true;
+        app.video.max_edge = Some(720);
+
+        app.apply_option_value(Setting::VideoCodec, "av1");
+        app.apply_option_value(Setting::VideoEncoder, "av1_nvenc");
+        assert_eq!(app.video.options.get("cq").map(String::as_str), Some("19"));
+        assert!(app.video.scale_hw);
+        assert_eq!(app.video.max_edge, Some(720));
+    }
+
+    #[test]
+    fn opening_a_picker_marks_the_current_value() {
+        let (_temp, mut app) = test_app();
+        app.setting_cursor = 0;
+        app.activate_setting();
+        let Overlay::Picker(picker) = &app.overlay else {
+            panic!("codec picker did not open");
+        };
+        assert_eq!(picker.setting, Setting::VideoCodec);
+        let selected = &picker.options[picker.cursor];
+        assert_eq!(selected.value, "av1");
+    }
+
+    #[test]
+    fn remembers_encoder_and_device_per_codec() {
+        let (temp, mut app) = test_app();
+        let settings = temp.path().join("config/defaults.json");
+        app.defaults_path = Some(settings.clone());
+
+        app.apply_option_value(Setting::VideoEncoder, "av1_nvenc");
+        assert!(settings.exists());
+        app.apply_option_value(Setting::VideoCodec, "h264");
+        assert_eq!(app.video.encoder, "h264_nvenc");
+
+        let mut restored = App::new_with_capabilities(
+            temp.path().to_path_buf(),
+            None,
+            "out".to_string(),
+            false,
+            false,
+            Capabilities::fixture(),
+        )
+        .unwrap();
+        restored.defaults_path = Some(settings);
+        restored.load_saved_video_choices();
+        let codec = restored.video.codec.clone();
+        assert!(restored.apply_saved_video_choice(&codec));
+        assert_eq!(restored.video.encoder, "av1_nvenc");
+        assert_eq!(
+            restored
+                .video
+                .device
+                .as_ref()
+                .map(|device| device.id.as_str()),
+            Some("0")
+        );
+        restored.apply_option_value(Setting::VideoCodec, "h264");
+        assert_eq!(restored.video.encoder, "h264_nvenc");
+    }
+
+    #[test]
+    fn option_values_are_checked_against_ffmpeg_metadata() {
+        let option = EncoderOption {
+            name: "preset".to_string(),
+            type_name: "int".to_string(),
+            flags: String::new(),
+            description: "Encoding preset".to_string(),
+            default: Some("6".to_string()),
+            range: Some((0.0, 13.0)),
+            choices: Vec::new(),
+        };
+        assert!(validate_option_value(&option, "6").is_ok());
+        assert!(validate_option_value(&option, "20").is_err());
+        assert!(
+            validate_option_value(&option, "slow").is_ok(),
+            "FFmpeg may accept named values"
+        );
     }
 
     #[test]
@@ -1146,10 +2518,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_and_clamping_helpers_are_stable() {
-        assert_eq!(cycle(0, 4, -1), 3);
-        assert_eq!(cycle(3, 4, 1), 0);
-        assert_eq!(cycle(0, 0, 1), 0);
+    fn quality_steps_clamp() {
         assert_eq!(step_value(30, 1, 1, 0, 51), 31);
         assert_eq!(step_value(51, 1, 5, 0, 51), 51);
         assert_eq!(step_value(0, -1, 1, 0, 51), 0);

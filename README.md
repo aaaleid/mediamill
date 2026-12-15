@@ -5,13 +5,12 @@
 
 A terminal UI for converting and compressing videos and images.
 
-MediaMill uses **SVT-AV1** for its default video preset and its own AVIF pipeline for
-images. It is built for one job: shrinking media while keeping it visually close to
-the source, with outputs kept separate from the originals.
+MediaMill discovers the encoders, hardware backends, devices, filters, and containers
+that the installed FFmpeg reports. Video settings are not a fixed set of built-in
+quality profiles: you choose a codec, then an encoder, a pipeline device, the decode
+and scaling stages, and any FFmpeg encoder options you want.
 
-![MediaMill browser interface](docs/screenshot.png)
-
-Before encoding, MediaMill runs a dependency check:
+Before encoding, MediaMill checks the external tools:
 
 ```console
 $ mediamill --check
@@ -21,11 +20,49 @@ It requires FFmpeg, FFprobe, and ImageMagick 7. AVIF output uses
 [`avifenc`](https://github.com/AOMediaCodec/libavif) when present and falls back to
 FFmpeg otherwise. The binary is tested on Linux.
 
+## Capability discovery
+
+Every time MediaMill starts, it asks FFmpeg for its catalog:
+
+- video encoders from `ffmpeg -encoders`
+- hardware acceleration methods from `ffmpeg -hwaccels`
+- filters from `ffmpeg -filters`
+- containers from `ffmpeg -formats`
+- encoder-specific pixel formats and AVOptions from `ffmpeg -h encoder=NAME`
+
+It also enumerates the platform devices it can identify:
+
+| Backend | Device discovery |
+| --- | --- |
+| NVENC/CUDA | NVIDIA GPUs from `/proc/driver/nvidia/gpus`, otherwise the system default |
+| VAAPI | DRM render nodes under `/dev/dri`, with their PCI addresses |
+| QSV | Intel render nodes, otherwise the system default |
+| AMF | system default |
+| VideoToolbox | system default |
+| Vulkan | system default |
+
+Use the diagnostic command to print this report without starting the UI:
+
+```console
+$ mediamill --capabilities
+```
+
+The report also prints the hardware scaling filters FFmpeg advertises. Discovery is
+structural: MediaMill does not run trial encodes for every hardware combination.
+A device listed by FFmpeg can still be rejected by the driver when a job runs. In
+that case FFmpeg's error is reported for that file; MediaMill does not silently
+retry with a different encoder or with the CPU.
+
 ## Features
 
 - Browse folders, move between directories, and select files across folders.
 - Compress and convert both videos and images in one batch.
-- CPU AV1 via SVT-AV1, plus HEVC and H.264 profiles for compatibility.
+- Select from every video encoder FFmpeg reports, grouped by codec and backend.
+- Select a specific pipeline device for hardware encoders.
+- Choose software or hardware decode and scale stages where they are implemented.
+- Edit the encoder's own AVOptions and rate controls; there is no universal quality
+  slider.
+- Choose the output container and pixel format.
 - AVIF, WebP, JPEG, and PNG image output.
 - Optional downscaling, metadata stripping, audio handling, and controlled overwrites.
 - Live progress, speed/FPS, ETA, cancellation, and a per-file final report.
@@ -33,20 +70,25 @@ FFmpeg otherwise. The binary is tested on Linux.
 - Missing tools are reported by `--check` and inside the help panel.
 - Honours [`NO_COLOR`](https://no-color.org/) through the terminal backend. The UI
   remains usable without colour: list cursors are also marked with a `›` gutter.
+- Remembers the chosen encoder and device for each codec.
 
 ## Requirements
 
 | Tool | Required | Purpose |
 | --- | --- | --- |
-| `ffmpeg` | Yes | Video and AVIF fallback encoding |
+| `ffmpeg` | Yes | Video and image encoding, capability discovery |
 | `ffprobe` | Yes | Video metadata and progress |
 | `magick` (ImageMagick 7) | Yes | Image conversion |
 | `avifenc` (libavif) | Recommended | AVIF images with alpha |
 
-FFmpeg must include the encoders used by the profiles you pick:
+Every video encoder in the picker comes from the installed FFmpeg build. To see
+which encoders and hardware backends are available:
 
 ```console
-$ ffmpeg -encoders | grep -E 'libsvtav1|libx265|libx264'
+$ ffmpeg -encoders
+$ ffmpeg -hwaccels
+$ ffmpeg -filters
+$ mediamill --capabilities
 ```
 
 Image input support follows the installed ImageMagick delegates. AVIF inputs are
@@ -85,10 +127,15 @@ mediamill ~/Videos              # open a folder
 mediamill /media/archive/clip.mp4
 mediamill ~/Videos --output processed --strip-metadata
 mediamill --check               # report external tool versions and exit
+mediamill --capabilities        # print discovered encoders, devices, and containers
 ```
 
-`mediamill` keeps its settings in memory. Use the browser to select files, use `Tab`
-to move into the Output pane, and press `r` to start the batch.
+Use the browser to select files, use `Tab` to move into the Encoding pane, and press
+`r` to start the batch.
+
+The initial selection prefers AV1 with `libsvtav1` when the build offers it, then
+H.264 or HEVC software encoders. This is only the starting point; it is not a quality
+ranking. Encoder/device choices you make are remembered per codec.
 
 ### Keys
 
@@ -102,9 +149,15 @@ to move into the Output pane, and press `r` to start the batch.
 | Files | `.` | Show or hide dotfiles |
 | Files | `PgUp` / `PgDn`, `Home` / `End` | Move by ten / jump to an end |
 | Settings | `↑`/`↓`, `j`/`k` | Choose a setting |
-| Settings | `←`/`→`, `h`/`l` | Change a value |
-| Settings | `PgUp` / `PgDn` | Change quality by 5 |
-| Settings | `Enter` / `Space` | Cycle, edit, or toggle the selected setting |
+| Settings | `Enter` / `Space` | Open the picker, edit the folder, or toggle |
+| Settings | `←`/`→`, `h`/`l` | Change image quality by one |
+| Settings | `PgUp` / `PgDn` | Change image quality by five |
+| Picker | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | Move |
+| Picker | `Enter` / `Esc` | Select / cancel |
+| Encoder options | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | Move |
+| Encoder options | `Enter` / `Esc` | Edit the selected option / go back |
+| Option editor | `Enter` / `Esc` | Save / cancel |
+| Option editor | empty value | Remove the override and restore the FFmpeg default |
 | Any | `Tab` | Switch between Files and Settings |
 | Any | `?` | Open help |
 | Any | `r` | Start encoding the selected files |
@@ -121,49 +174,112 @@ Relative output folders are resolved separately for each source file.
 
 | Setting | Notes |
 | --- | --- |
-| Video profile | AV1 Archive, AV1 Compact, HEVC Broad, or H.264 Broad |
-| Video CRF | 0–51. Lower means better quality and a larger file |
+| Video codec | Every codec that has at least one encoder in the installed FFmpeg |
+| Video encoder | Every matching encoder, with its backend |
+| Pipeline device | The devices discovered for the selected hardware backend |
+| Decode | Software, or hardware for NVENC/CUDA and VAAPI when supported |
+| Scale | Software, or the hardware scaler for NVENC/CUDA and VAAPI. Requires a video max edge |
 | Video max edge | Original, 2160, 1440, 1080, 720, or 480 px |
-| Image profile | AVIF, WebP, JPEG, or PNG |
-| Image quality | 1–100; ignored by the lossless PNG profile |
+| Pixel format | Encoder-supported software formats; hidden when hardware frames decide the format |
+| Encoder options | FFmpeg AVOptions reported by `ffmpeg -h encoder=NAME` |
+| Container | Curated list of FFmpeg muxers and their extensions |
+| Audio | Auto, AAC 256k, Opus 160k, or Mute |
+| Image format | AVIF, WebP, JPEG, or PNG |
+| Image quality | 1–100; PNG is lossless and ignores this value |
 | Image max edge | Original, 2160, 1440, 1080, 720, or 480 px |
-| Audio | Auto, AAC 256k, or Mute (videos) |
 | Output folder | Defaults to `mediamill-output` beside each source |
 | Overwrite | Off by default. Replaces existing output files only |
 | Strip metadata | Removes EXIF/GPS/timestamps and other tags |
 
-Changing a profile resets its quality value to that profile's default. A selected
-profile only affects future batches.
+Changing the encoder clears the per-selection encoder options, resets hardware stages,
+and chooses the first device for the new backend unless a saved device is valid.
+Changing the codec uses the saved encoder/device choice for that codec when it is
+still available. Otherwise it prefers the previous encoder's backend when that
+backend offers an encoder for the new codec, then a software encoder, then the first
+available encoder.
 
-`Audio: Auto` copies AAC streams untouched and transcodes other codecs to AAC 256k
-inside the MP4 container.
+Image format changes reset image quality to that format's starting value. A selected
+setting only affects future batches.
 
-### Profiles
+`Audio: Auto` uses container-compatible audio. AAC containers copy AAC and encode
+other codecs to AAC 256k. WebM and Ogg copy Opus/Vorbis and otherwise encode Opus
+160k. `AAC 256k` is not offered for WebM/Ogg, and `Opus 160k` is offered only for
+MP4, MOV, Matroska, WebM, and Ogg.
 
-| Video profile | Encoder | Default quality | Output |
-| --- | --- | --- | --- |
-| AV1 Archive | `libsvtav1` preset 6, tune VQ | CRF 24, 10-bit | MP4 |
-| AV1 Compact | `libsvtav1` preset 8, tune VQ | CRF 30, 10-bit | MP4 |
-| HEVC Broad | `libx265` preset medium | CRF 21, 10-bit, `hvc1` tag | MP4 |
-| H.264 Broad | `libx264` preset medium | CRF 20, 8-bit | MP4 |
+#### Encoder options
 
-| Image profile | Encoder | Default quality | Output |
-| --- | --- | --- | --- |
-| AVIF | `avifenc` quality scale, or FFmpeg/SVT-AV1 CRF fallback | 60 | `.avif` |
-| WebP | ImageMagick / libwebp | 82 | `.webp` |
-| JPEG | ImageMagick / libjpeg | 86 | `.jpg` |
-| PNG | ImageMagick / libpng | lossless | `.png` |
+The encoder options editor lists every AVOption FFmpeg reports for the selected
+encoder. It includes rate controls such as `cq`, `rc`, `crf`, `preset`, profile and
+level controls. Encoder parameters are passed to FFmpeg as individual arguments.
+Entering an empty value removes the override so FFmpeg uses its own default.
 
-AV1 Archive is the default for a reason: on high-bitrate 4K phone footage it can
-produce large savings while retaining detail. Use AV1 Compact for smaller files and
-HEVC/H.264 when a target device needs broader compatibility. CPU encoding is used
-throughout. Hardware encoders are intentionally not part of the profiles.
+Device selection and fallback policy are not arbitrary encoder options. MediaMill
+manages them through the Pipeline device and Decode/Scale settings. Integer and float
+options with a reported range are checked before the value is stored.
+
+#### Per-codec defaults
+
+The chosen encoder and device for a codec are stored after you change them. They are
+read back when the same codec is selected later, and used for the initial codec at
+startup when valid. The file is:
+
+```console
+${MEDIAMILL_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mediamill}/defaults.json
+```
+
+`MEDIAMILL_CONFIG_DIR` overrides the directory. The file contains only the per-codec
+encoder and device choices. Other settings and encoder options remain in memory for
+the current run.
+
+## Pipeline support
+
+MediaMill offers every video encoder reported by FFmpeg. The table shows which
+pipeline stages are wired for each hardware backend:
+
+| Backend | Encoder selection | Device selection | Hardware decode | Hardware scale | Software decode/scale |
+| --- | --- | --- | --- | --- | --- |
+| NVENC/CUDA | Yes | CUDA device | Yes | `scale_cuda` | Yes |
+| VAAPI | Yes | DRM render node | Yes | `scale_vaapi` | Yes |
+| QSV | Yes | Render node / system | No | No | Yes |
+| AMF | Yes | System default | No | No | Yes |
+| VideoToolbox | Yes | System default | No | No | Yes |
+| Vulkan | Yes | System default | No | No | Yes |
+
+Hardware frames stay on the selected device. Where a pipeline crosses between
+hardware and CPU frames, MediaMill inserts the corresponding `hwupload`,
+`hwdownload`, `hwupload_cuda`, or format conversion explicitly. The Pixel format row
+reflects whether the encoder receives software or hardware frames.
+
+NVENC/CUDA and VAAPI have the hardware decode and scale stages wired end to end. The
+other hardware backends currently use software decode and scaling and then encode on
+the selected hardware. VideoToolbox encoding explicitly disables FFmpeg's software
+fallback (`-allow_sw 0`). No hardware encoder is retried with the CPU when it fails.
+
+This is deliberately not a claim that every device can encode every codec. The
+installed FFmpeg, driver, and hardware ultimately decide. A selected combination
+that cannot initialize fails the job with the FFmpeg error.
+
+## Images
+
+Images are a separate pipeline:
+
+| Image output | Path | Starting quality |
+| --- | --- | --- |
+| AVIF | `avifenc`, or FFmpeg/libsvtav1 fallback | 60 |
+| WebP | ImageMagick / libwebp | 82 |
+| JPEG | ImageMagick / libjpeg | 86 |
+| PNG | ImageMagick / libpng | lossless |
+
+Images do not expose hardware encode, decode, or scale stages. Animated inputs use
+the first frame. AVIF output preserves alpha with `avifenc`; the FFmpeg fallback
+writes an opaque image and is intended only when `avifenc` is unavailable.
 
 ## Outputs and safety
 
 - The default output folder is `mediamill-output` next to each source file.
-- A converted file keeps the source stem and takes the profile's extension, for
-  example `clip.mov` → `mediamill-output/clip.mp4`.
+- A converted file keeps the source stem and takes the selected video container's
+  extension or the selected image format's extension, for example `clip.mov` →
+  `mediamill-output/clip.mp4`.
 - If a target already exists and **Overwrite** is off, it is skipped and reported.
   When nothing remains to encode, the reason is shown in the status line. If two
   selected inputs resolve to the same target, the second is skipped.
@@ -171,13 +287,13 @@ throughout. Hardware encoders are intentionally not part of the profiles.
   **Overwrite** enabled.
 - Encoding happens in a hidden temporary file in the target folder. Only a
   successful encode is moved into place; failed and cancelled jobs are cleaned up.
-- Video outputs are always MP4. Subtitles, data streams, and attachments are not
-  carried over. Audio is handled as described above.
-- Images use the first frame of an animated input.
-- `avifenc` preserves alpha in AVIF output. The FFmpeg AVIF fallback writes an
-  opaque image and is intended only when `avifenc` is unavailable.
-- HDR-specific signalling is not managed by the profiles. They are tuned for SDR
-  material and normal delivery rather than HDR mastering.
+- Video outputs use the selected FFmpeg muxer. Subtitles, data streams, and
+  attachments are not carried over.
+- MP4, MOV, and 3GP outputs use the MP4 fast-start layout.
+- Video audio is handled by the selected Audio mode.
+- HDR-specific signalling is not managed. The controls expose FFmpeg options, but
+  colour metadata, mastering displays, and HDR delivery are the user's
+  responsibility.
 
 Transcoding is lossy. Keep irreplaceable originals somewhere else if the bytes
 matter, not just the picture.
@@ -196,6 +312,9 @@ ImageMagick 7, and `avifenc`:
 ```console
 cargo test --test encode_smoke -- --ignored
 ```
+
+Hardware-free CI tests cover capability parsing, option parsing, and command
+construction for software, NVENC/CUDA, VAAPI, QSV, AMF, VideoToolbox, and Vulkan.
 
 External tools are located with `tools::on_path` before they are used. MediaMill is
 fully local and makes no network requests.

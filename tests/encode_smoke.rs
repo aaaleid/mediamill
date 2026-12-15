@@ -1,8 +1,9 @@
 //! End-to-end encoder checks. These need the external tools MediaMill uses.
 
+use mediamill::capabilities::{Backend, Capabilities};
+use mediamill::config::IMAGE_FORMATS;
 use mediamill::engine::{Engine, EngineEvent};
 use mediamill::plan::{EncodeOptions, plan_jobs};
-use mediamill::profiles::{IMAGE_PROFILES, VIDEO_PROFILES};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -101,12 +102,11 @@ fn encodes_video_and_images() {
     let opaque = make_image(&input, "opaque.png", false);
     let transparent = make_image(&input, "transparent.png", true);
 
-    let options = EncodeOptions {
-        output_dir: output.to_string_lossy().into_owned(),
-        video_max_edge: Some(160),
-        strip_metadata: true,
-        ..EncodeOptions::default()
-    };
+    let capabilities = Capabilities::load();
+    let mut options = EncodeOptions::initial(&capabilities);
+    options.output_dir = output.to_string_lossy().into_owned();
+    options.video.max_edge = Some(160);
+    options.strip_metadata = true;
     let plan = plan_jobs(
         &[video.clone(), opaque.clone(), transparent.clone()],
         &options,
@@ -156,7 +156,7 @@ fn encodes_video_and_images() {
 
 #[test]
 #[ignore = "requires ffmpeg, ffprobe, ImageMagick, and avifenc"]
-fn every_profile_can_encode_a_short_input() {
+fn every_software_encoder_for_the_default_codec_and_image_format_encodes() {
     let temp = tempdir().unwrap();
     let input = temp.path().join("input");
     let output = temp.path().join("output");
@@ -164,33 +164,40 @@ fn every_profile_can_encode_a_short_input() {
     fs::create_dir_all(&output).unwrap();
     let video = make_video(&input);
     let image = make_image(&input, "opaque.png", false);
+    let capabilities = Capabilities::load();
+    let initial = EncodeOptions::initial(&capabilities);
 
-    for (index, profile) in VIDEO_PROFILES.iter().enumerate() {
-        let options = EncodeOptions {
-            video_profile: *profile,
-            video_crf: profile.default_crf,
-            output_dir: output
-                .join(format!("video-{index}"))
-                .to_string_lossy()
-                .into_owned(),
-            ..EncodeOptions::default()
-        };
+    let encoders: Vec<String> = capabilities
+        .encoders_for_codec(&initial.video.codec)
+        .into_iter()
+        .filter(|encoder| encoder.backend == Backend::Software)
+        .map(|encoder| encoder.name.clone())
+        .collect();
+    for (index, encoder) in encoders.iter().enumerate() {
+        let mut options = initial.clone();
+        options.video.encoder = encoder.clone();
+        options.video.device = None;
+        options.video.decode_hw = false;
+        options.video.scale_hw = false;
+        options.video.options.clear();
+        options.output_dir = output
+            .join(format!("video-{index}"))
+            .to_string_lossy()
+            .into_owned();
         let plan = plan_jobs(std::slice::from_ref(&video), &options);
         assert_eq!(plan.jobs.len(), 1);
         let outcomes = run_jobs(plan.jobs);
         assert!(outcomes[0].succeeded(), "{:?}", outcomes[0].error);
     }
 
-    for (index, profile) in IMAGE_PROFILES.iter().enumerate() {
-        let options = EncodeOptions {
-            image_profile: *profile,
-            image_quality: profile.default_quality,
-            output_dir: output
-                .join(format!("image-{index}"))
-                .to_string_lossy()
-                .into_owned(),
-            ..EncodeOptions::default()
-        };
+    for (index, format) in IMAGE_FORMATS.iter().enumerate() {
+        let mut options = initial.clone();
+        options.image.format = format.kind;
+        options.image.quality = format.default_quality;
+        options.output_dir = output
+            .join(format!("image-{index}"))
+            .to_string_lossy()
+            .into_owned();
         let plan = plan_jobs(std::slice::from_ref(&image), &options);
         assert_eq!(plan.jobs.len(), 1);
         let outcomes = run_jobs(plan.jobs);

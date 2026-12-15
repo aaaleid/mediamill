@@ -51,6 +51,7 @@ pub struct MediaInfo {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub video_codec: Option<String>,
+    pub pixel_format: Option<String>,
     pub audio_codecs: Vec<String>,
     pub bit_rate: Option<u64>,
     pub size: u64,
@@ -69,6 +70,7 @@ struct ProbeStream {
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    pix_fmt: Option<String>,
     bit_rate: Option<String>,
 }
 
@@ -127,6 +129,7 @@ fn parse_probe_json(json: &str) -> Result<MediaInfo, String> {
             Some("video") if !found_video => {
                 found_video = true;
                 info.video_codec = stream.codec_name.clone();
+                info.pixel_format = stream.pix_fmt.clone();
                 info.width = stream.width;
                 info.height = stream.height;
                 if info.bit_rate.is_none() {

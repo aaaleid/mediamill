@@ -1,9 +1,7 @@
 use crate::app::{
-    App, Focus, Overlay, Screen, StatusKind, SummaryItem, SummaryStatus, format_duration,
+    App, Focus, Overlay, SETTINGS, Screen, StatusKind, SummaryItem, SummaryStatus, format_duration,
 };
 use crate::media::format_bytes;
-use crate::plan::{EDGE_OPTIONS, MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY};
-use crate::profiles::{IMAGE_PROFILES, VIDEO_PROFILES};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -77,6 +75,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_help(frame, app);
     } else if app.overlay == Overlay::EditOutput {
         draw_output_editor(frame, app);
+    } else if let Overlay::Picker(_) = &app.overlay {
+        draw_picker(frame, app);
+    } else if let Overlay::EncoderOptions { .. } = &app.overlay {
+        draw_encoder_options(frame, app);
+    } else if let Overlay::EditOption { .. } = &app.overlay {
+        draw_option_editor(frame, app);
     }
 }
 
@@ -148,7 +152,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let text = if app.overlay == Overlay::Help {
+    let text = if let Overlay::Picker(_) = &app.overlay {
+        "↑↓ move  ·  Enter select  ·  Esc cancel"
+    } else if let Overlay::EncoderOptions { .. } = &app.overlay {
+        "↑↓ move  ·  Enter edit  ·  Esc back"
+    } else if let Overlay::EditOption { .. } = &app.overlay {
+        "Enter save  ·  empty removes  ·  Esc cancel"
+    } else if app.overlay == Overlay::Help {
         "? / Esc close help"
     } else if app.overlay == Overlay::EditOutput {
         "Enter save  ·  Esc cancel"
@@ -159,7 +169,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Screen::Browser if app.focus == Focus::Files => {
                 "↑↓ move  Enter toggle  Space select  Tab settings  ? help  r run  q quit"
             }
-            Screen::Browser => "↑↓ choose  ←→ change  Enter edit  Tab files  ? help  r run  q quit",
+            Screen::Browser => {
+                "↑↓ choose  Enter select  ←→ quality  Tab files  ? help  r run  q quit"
+            }
         }
     };
 
@@ -287,7 +299,11 @@ fn draw_settings(frame: &mut Frame, app: &mut App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border_color))
         .title(Line::from(Span::styled(
-            " Output ",
+            if focused {
+                "▸ Encoding "
+            } else {
+                " Encoding "
+            },
             Style::new()
                 .fg(if focused { BLUE } else { MUTED })
                 .add_modifier(Modifier::BOLD),
@@ -315,55 +331,25 @@ fn draw_settings(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn setting_rows(app: &App) -> Vec<(&'static str, String)> {
-    let image_profile = IMAGE_PROFILES[app.image_profile_idx];
-    vec![
-        (
-            "Video profile",
-            VIDEO_PROFILES[app.video_profile_idx].label.to_string(),
-        ),
-        ("Video CRF", app.video_crf.to_string()),
-        (
-            "Video max edge",
-            short_edge(EDGE_OPTIONS[app.video_edge_idx]),
-        ),
-        ("Image profile", image_profile.label.to_string()),
-        (
-            "Image quality",
-            if image_profile.lossless {
-                "lossless".to_string()
-            } else {
-                app.image_quality.to_string()
-            },
-        ),
-        (
-            "Image max edge",
-            short_edge(EDGE_OPTIONS[app.image_edge_idx]),
-        ),
-        ("Audio", app.audio.label().to_string()),
-        ("Output folder", app.output_dir.clone()),
-        ("Overwrite", yes_no(app.overwrite)),
-        ("Strip metadata", yes_no(app.strip_metadata)),
-    ]
-}
-
 fn build_setting_items(app: &App, width: u16) -> Vec<ListItem<'static>> {
     let width = width as usize;
     let gutter_width = 2usize;
-    let label_width = 14usize.min(width.saturating_sub(gutter_width + 1 + 5));
+    let label_width = 15usize.min(width.saturating_sub(gutter_width + 1 + 5));
     let gap = 1usize;
     let value_width = width.saturating_sub(gutter_width + label_width + gap);
 
-    setting_rows(app)
-        .into_iter()
+    SETTINGS
+        .iter()
         .enumerate()
-        .map(|(index, (label, value))| {
+        .map(|(index, setting)| {
             let label_color = match index {
-                0..=2 => BLUE,
-                3..=5 => PURPLE,
+                0..=9 => BLUE,
+                10..=12 => PURPLE,
                 _ => MUTED,
             };
-            let label_padded = pad_right(&truncate_right(label, label_width), label_width);
+            let value = app.setting_value(*setting);
+            let label_padded =
+                pad_right(&truncate_right(setting.label(), label_width), label_width);
             let value_text = pad_right(&truncate_right(&value, value_width), value_width);
             let spans = vec![
                 Span::styled(
@@ -397,13 +383,13 @@ fn draw_setting_detail(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0],
     );
 
-    let label = setting_label(app.setting_cursor);
+    let setting = SETTINGS[app.setting_cursor];
     let line = Line::from(vec![
         Span::styled(
-            format!("{label}  "),
+            format!("{}  ", setting.label()),
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(setting_description(app), Style::new().fg(MUTED)),
+        Span::styled(app.setting_detail(setting), Style::new().fg(MUTED)),
     ]);
     frame.render_widget(
         Paragraph::new(line)
@@ -411,50 +397,6 @@ fn draw_setting_detail(frame: &mut Frame, app: &App, area: Rect) {
             .style(Style::new().bg(PANEL).fg(TEXT)),
         chunks[1],
     );
-}
-
-fn setting_label(index: usize) -> &'static str {
-    match index {
-        0 => "Video profile",
-        1 => "Video CRF",
-        2 => "Video max edge",
-        3 => "Image profile",
-        4 => "Image quality",
-        5 => "Image max edge",
-        6 => "Audio",
-        7 => "Output folder",
-        8 => "Overwrite",
-        9 => "Strip metadata",
-        _ => "",
-    }
-}
-
-fn setting_description(app: &App) -> String {
-    match app.setting_cursor {
-        0 => VIDEO_PROFILES[app.video_profile_idx].description.to_string(),
-        1 => format!(
-            "Lower means better quality and a larger file. 0–51; the profile default is {}.",
-            VIDEO_PROFILES[app.video_profile_idx].default_crf
-        ),
-        2 => "Downscale only when the long edge is larger. Aspect ratio is kept and dimensions stay even.".to_string(),
-        3 => IMAGE_PROFILES[app.image_profile_idx].description.to_string(),
-        4 => {
-            if IMAGE_PROFILES[app.image_profile_idx].lossless {
-                "PNG is lossless, so quality is not used. Switch profiles to adjust a lossy format.".to_string()
-            } else {
-                format!(
-                    "{MIN_IMAGE_QUALITY}–{MAX_IMAGE_QUALITY}; higher means better quality and a larger file. The profile default is {}.",
-                    IMAGE_PROFILES[app.image_profile_idx].default_quality
-                )
-            }
-        }
-        5 => "Downscale images so their long edge is at most this size. Images are never upscaled.".to_string(),
-        6 => app.audio.description().to_string(),
-        7 => "Relative folders are created inside each source file's folder; absolute paths are used as-is.".to_string(),
-        8 => "Replace existing output files. Source files are never overwritten; finished encodes are moved into place only after success.".to_string(),
-        9 => "Remove EXIF, GPS, timestamps and other tags. Rotation is applied first so pictures stay upright.".to_string(),
-        _ => String::new(),
-    }
 }
 
 fn draw_running(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -508,7 +450,7 @@ fn draw_running(frame: &mut Frame, app: &mut App, area: Rect) {
             Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  ·  {}  ·  {}", job.kind.label(), job.profile_label()),
+            format!("  ·  {}  ·  {}", job.kind.label(), job.output_label()),
             Style::new().fg(BLUE),
         ),
     ]);
@@ -879,7 +821,7 @@ fn draw_summary_detail(frame: &mut Frame, item: &SummaryItem, area: Rect) {
         Line::from(vec![
             Span::styled("result  ", Style::new().fg(FAINT)),
             Span::styled(
-                item.profile.clone().unwrap_or_else(|| "—".to_string()) + " · ",
+                item.output_label.clone().unwrap_or_else(|| "—".to_string()) + " · ",
                 Style::new().fg(MUTED),
             ),
             Span::styled(result, Style::new().fg(color)),
@@ -934,10 +876,19 @@ fn draw_help(frame: &mut Frame, app: &App) {
         help_row(
             "↑↓ / j k",
             "choose a setting",
-            "←→ / h l",
-            "change its value",
+            "Enter / Space",
+            "open picker / toggle",
         ),
-        help_row("PgUp / PgDn", "quality ±5", "Enter", "edit folder / toggle"),
+        help_row(
+            "←→ / h l",
+            "image quality",
+            "PgUp / PgDn",
+            "image quality ±5",
+        ),
+        Line::from(Span::styled(
+            "  Encoder options: Enter edits; empty restores the default.",
+            Style::new().fg(MUTED),
+        )),
         Line::from(Span::styled(
             "QUEUE",
             Style::new().fg(WARN).add_modifier(Modifier::BOLD),
@@ -960,10 +911,6 @@ fn draw_help(frame: &mut Frame, app: &App) {
         Line::from(Span::styled(
             "─".repeat(inner.width as usize),
             Style::new().fg(BORDER),
-        )),
-        Line::from(Span::styled(
-            "Press ? or Esc to close.",
-            Style::new().fg(FAINT),
         )),
     ];
 
@@ -1049,6 +996,284 @@ fn draw_output_editor(frame: &mut Frame, app: &App) {
     );
 }
 
+fn draw_picker(frame: &mut Frame, app: &mut App) {
+    let state = match &app.overlay {
+        Overlay::Picker(state) => state.clone(),
+        _ => return,
+    };
+    let area = centered_rect(
+        frame.area(),
+        88,
+        frame.area().height.saturating_sub(6).clamp(12, 30),
+    );
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(BLUE))
+        .title(Line::from(Span::styled(
+            format!(" {} ", state.title),
+            Style::new().fg(BLUE).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let sections = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(4),
+    ])
+    .split(inner);
+    let width = sections[0].width as usize;
+    let marker_width = 2usize;
+    let items: Vec<ListItem<'static>> = state
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let label = if option.enabled {
+                option.label.clone()
+            } else {
+                format!("{} (unavailable)", option.label)
+            };
+            let label = truncate_right(&label, width.saturating_sub(marker_width));
+            let label = pad_right(&label, width.saturating_sub(marker_width));
+            let label_style = if option.enabled {
+                Style::new().fg(TEXT)
+            } else {
+                Style::new().fg(FAINT)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if index == state.cursor { "› " } else { "  " },
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(label, label_style),
+            ]))
+        })
+        .collect();
+    app.picker_list_state.select(Some(state.cursor));
+    let list = List::new(items)
+        .style(Style::new().bg(PANEL).fg(TEXT))
+        .highlight_style(Style::new().bg(HIGHLIGHT).add_modifier(Modifier::BOLD));
+    frame.render_stateful_widget(list, sections[0], &mut app.picker_list_state);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(sections[1].width as usize),
+            Style::new().fg(BORDER),
+        )))
+        .style(Style::new().bg(PANEL)),
+        sections[1],
+    );
+
+    let detail = state
+        .options
+        .get(state.cursor)
+        .map(|option| {
+            if option.enabled {
+                option.detail.clone()
+            } else {
+                format!("Unavailable. {}", option.detail)
+            }
+        })
+        .unwrap_or_default();
+    let detail_color = state
+        .options
+        .get(state.cursor)
+        .filter(|option| !option.enabled)
+        .map(|_| ERROR)
+        .unwrap_or(MUTED);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            detail,
+            Style::new().fg(detail_color),
+        )))
+        .wrap(Wrap { trim: true })
+        .style(Style::new().bg(PANEL).fg(TEXT)),
+        sections[2],
+    );
+}
+
+fn draw_encoder_options(frame: &mut Frame, app: &mut App) {
+    let cursor = match &app.overlay {
+        Overlay::EncoderOptions { cursor } => *cursor,
+        _ => return,
+    };
+    let details = app.current_encoder_details().cloned();
+    let encoder_name = app.video.encoder.clone();
+    let changed = app.video.options.clone();
+
+    let area = centered_rect(
+        frame.area(),
+        92,
+        frame.area().height.saturating_sub(4).clamp(12, 40),
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(BLUE))
+        .title(Line::from(Span::styled(
+            format!(" Encoder options · {encoder_name} "),
+            Style::new().fg(BLUE).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(details) = details else {
+        frame.render_widget(
+            Paragraph::new("FFmpeg encoder options are not loaded.")
+                .style(Style::new().bg(PANEL).fg(MUTED)),
+            inner,
+        );
+        return;
+    };
+
+    let sections = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(6),
+    ])
+    .split(inner);
+    let width = sections[0].width as usize;
+    let gutter_width = 2usize;
+    let name_width = 24usize.min(width.saturating_sub(gutter_width + 20));
+    let separator_width = 3usize;
+    let marker_width = 2usize;
+    let value_width =
+        width.saturating_sub(gutter_width + name_width + separator_width + marker_width);
+    let selected = details.options.get(cursor).cloned();
+
+    let items: Vec<ListItem<'static>> = details
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let current = changed.get(&option.name);
+            let value = current
+                .cloned()
+                .or_else(|| option.default.clone())
+                .unwrap_or_default();
+            let marker = if current.is_some() { " ●" } else { "  " };
+            let label = pad_right(
+                &truncate_right(&format!("-{}", option.name), name_width),
+                name_width,
+            );
+            let value = pad_right(&truncate_right(&value, value_width), value_width);
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if index == cursor { "› " } else { "  " },
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    label,
+                    Style::new().fg(if current.is_some() { ACCENT } else { TEXT }),
+                ),
+                Span::styled(" = ", Style::new().fg(FAINT)),
+                Span::styled(
+                    format!("{value}{marker}"),
+                    Style::new().fg(if current.is_some() { TEXT } else { MUTED }),
+                ),
+            ]))
+        })
+        .collect();
+    app.options_list_state.select(Some(cursor));
+    let list = List::new(items)
+        .style(Style::new().bg(PANEL).fg(TEXT))
+        .highlight_style(Style::new().bg(HIGHLIGHT).add_modifier(Modifier::BOLD));
+    frame.render_stateful_widget(list, sections[0], &mut app.options_list_state);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(sections[1].width as usize),
+            Style::new().fg(BORDER),
+        )))
+        .style(Style::new().bg(PANEL)),
+        sections[1],
+    );
+
+    let Some(option) = selected else {
+        return;
+    };
+    let mut meta = format!(
+        "type {} · default {}",
+        option.type_name,
+        option.default.as_deref().unwrap_or("unset")
+    );
+    if let Some((min, max)) = option.range {
+        meta.push_str(&format!(" · range {min}..{max}"));
+    }
+    if !option.choices.is_empty() {
+        let choices = option
+            .choices
+            .iter()
+            .take(10)
+            .map(|choice| format!("{}={}", choice.name, choice.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        meta.push_str(&format!(" · choices [{choices}]"));
+    }
+    let info = vec![
+        Line::from(Span::styled(option.description, Style::new().fg(TEXT))),
+        Line::from(Span::styled(meta, Style::new().fg(MUTED))),
+    ];
+    frame.render_widget(
+        Paragraph::new(info)
+            .wrap(Wrap { trim: true })
+            .style(Style::new().bg(PANEL).fg(TEXT)),
+        sections[2],
+    );
+}
+
+fn draw_option_editor(frame: &mut Frame, app: &App) {
+    let (name, input, error) = match &app.overlay {
+        Overlay::EditOption {
+            name, input, error, ..
+        } => (name.clone(), input.clone(), error.clone()),
+        _ => return,
+    };
+    let area = centered_rect(frame.area(), 72, 7);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(Span::styled(
+            format!(" Option -{name} "),
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let available = inner.width.saturating_sub(4) as usize;
+    let shown = truncate_left(&input, available);
+    let input_line = Line::from(vec![
+        Span::styled("> ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(shown, Style::new().fg(TEXT)),
+        Span::styled("▌", Style::new().fg(ACCENT)),
+    ]);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Empty value removes the override and restores FFmpeg's default.",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(""),
+        input_line,
+        Line::from(Span::styled(
+            error.unwrap_or_default(),
+            Style::new().fg(ERROR),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::new().bg(PANEL).fg(TEXT))
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width.saturating_sub(2));
     let height = height.min(area.height.saturating_sub(2));
@@ -1058,17 +1283,6 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
         width,
         height,
     }
-}
-
-fn short_edge(edge: Option<u32>) -> String {
-    match edge {
-        None => "Original".to_string(),
-        Some(value) => format!("{value} px"),
-    }
-}
-
-fn yes_no(value: bool) -> String {
-    if value { "On" } else { "Off" }.to_string()
 }
 
 fn display_width(text: &str) -> usize {
@@ -1133,7 +1347,8 @@ fn pad_left(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{App, Overlay, Screen};
+    use crate::app::{App, Overlay, PickerOption, PickerState, Screen, Setting};
+    use crate::capabilities::{Capabilities, EncoderDetails, EncoderOption};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::fs;
@@ -1143,12 +1358,13 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("clip.mp4"), b"x").unwrap();
         fs::write(temp.path().join("photo.png"), b"x").unwrap();
-        let app = App::new(
+        let app = App::new_with_capabilities(
             temp.path().to_path_buf(),
             None,
             "out".to_string(),
             false,
             false,
+            Capabilities::fixture(),
         )
         .unwrap();
         (temp, app)
@@ -1173,7 +1389,7 @@ mod tests {
             let (_temp, mut app) = test_app();
             let screen = render(&mut app, width, height);
             assert!(screen.contains("MEDIA MILL"), "{screen}");
-            assert!(screen.contains("Video profile"), "{screen}");
+            assert!(screen.contains("Video codec"), "{screen}");
             assert!(screen.contains("clip.mp4"), "{screen}");
         }
     }
@@ -1202,6 +1418,70 @@ mod tests {
         let summary = render(&mut app, 100, 30);
         assert!(summary.contains("Report"), "{summary}");
         app.screen = Screen::Browser;
+    }
+
+    #[test]
+    fn picker_and_encoder_option_overlays_render() {
+        let (_temp, mut app) = test_app();
+
+        app.overlay = Overlay::Picker(PickerState {
+            title: "Video encoder".to_string(),
+            setting: Setting::VideoEncoder,
+            options: vec![
+                PickerOption {
+                    label: "libsvtav1".to_string(),
+                    detail: "software · AV1 (SVT)".to_string(),
+                    value: "libsvtav1".to_string(),
+                    enabled: true,
+                },
+                PickerOption {
+                    label: "av1_nvenc".to_string(),
+                    detail: "NVENC/CUDA · AV1 (NVENC)".to_string(),
+                    value: "av1_nvenc".to_string(),
+                    enabled: true,
+                },
+            ],
+            cursor: 1,
+        });
+        let picker = render(&mut app, 100, 30);
+        assert!(picker.contains("Video encoder"), "{picker}");
+        assert!(picker.contains("av1_nvenc"), "{picker}");
+        assert!(picker.contains("NVENC/CUDA"), "{picker}");
+        app.overlay = Overlay::None;
+
+        app.video.encoder = "libsvtav1".to_string();
+        app.encoder_details.insert(
+            "libsvtav1".to_string(),
+            EncoderDetails {
+                pixel_formats: vec!["yuv420p".to_string()],
+                hardware_device_types: Vec::new(),
+                options: vec![EncoderOption {
+                    name: "preset".to_string(),
+                    type_name: "int".to_string(),
+                    flags: String::new(),
+                    description: "Encoding preset".to_string(),
+                    default: Some("8".to_string()),
+                    range: Some((0.0, 13.0)),
+                    choices: Vec::new(),
+                }],
+            },
+        );
+        app.overlay = Overlay::EncoderOptions { cursor: 0 };
+        let options = render(&mut app, 100, 30);
+        assert!(options.contains("Encoder options"), "{options}");
+        assert!(options.contains("-preset"), "{options}");
+        assert!(options.contains("Encoding preset"), "{options}");
+
+        app.overlay = Overlay::EditOption {
+            cursor: 0,
+            name: "preset".to_string(),
+            input: "10".to_string(),
+            error: None,
+        };
+        let editor = render(&mut app, 100, 30);
+        assert!(editor.contains("Option -preset"), "{editor}");
+        assert!(editor.contains("10"), "{editor}");
+        assert!(editor.contains("removes the override"), "{editor}");
     }
 
     #[test]

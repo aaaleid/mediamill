@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mediamill::app::{App, Screen};
+use mediamill::capabilities::Capabilities;
 use mediamill::media::media_kind;
 use mediamill::tools::{Tools, version_line};
 use mediamill::ui;
@@ -35,6 +36,10 @@ struct Cli {
     /// Check external tools, print their versions, and exit.
     #[arg(long)]
     check: bool,
+
+    /// Print the FFmpeg encoders, hardware devices, and containers MediaMill discovered.
+    #[arg(long)]
+    capabilities: bool,
 }
 
 fn main() -> Result<()> {
@@ -42,6 +47,10 @@ fn main() -> Result<()> {
 
     if cli.check {
         run_check();
+        return Ok(());
+    }
+    if cli.capabilities {
+        run_capabilities();
         return Ok(());
     }
 
@@ -82,6 +91,113 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()
         }
     }
     Ok(())
+}
+
+fn run_capabilities() {
+    let capabilities = Capabilities::load();
+    println!("MediaMill capability report");
+    println!();
+
+    println!("Video encoders: {}", capabilities.encoders.len());
+    for codec in capabilities.codecs() {
+        let encoders = capabilities.encoders_for_codec(&codec);
+        println!("  {}", mediamill::capabilities::codec_label(&codec));
+        for encoder in encoders {
+            println!(
+                "    {:<28} {:<14} {}",
+                encoder.name,
+                encoder.backend.label(),
+                encoder.description
+            );
+        }
+    }
+
+    println!();
+    println!("Hardware devices:");
+    if capabilities.devices.is_empty() {
+        println!("  none discovered");
+    } else {
+        for device in &capabilities.devices {
+            println!(
+                "  {:<14} {:<16} {}",
+                device.backend.label(),
+                device.id,
+                device.label
+            );
+            if !device.detail.is_empty() {
+                println!("                 {}", device.detail);
+            }
+        }
+    }
+
+    println!();
+    println!(
+        "Hardware acceleration methods: {}",
+        if capabilities.hwaccels.is_empty() {
+            "none".to_string()
+        } else {
+            capabilities.hwaccels.join(", ")
+        }
+    );
+    let hardware_filters: Vec<&str> = [
+        "scale_cuda",
+        "scale_vaapi",
+        "scale_qsv",
+        "vpp_amf",
+        "scale_vulkan",
+    ]
+    .into_iter()
+    .filter(|filter| capabilities.filters.contains(*filter))
+    .collect();
+    println!(
+        "Hardware scaling filters detected: {}",
+        if hardware_filters.is_empty() {
+            "none".to_string()
+        } else {
+            hardware_filters.join(", ")
+        }
+    );
+    println!("Hardware decode/scale stages wired in MediaMill: NVENC/CUDA, VAAPI");
+    println!("Hardware encoding adapters: NVENC/CUDA, VAAPI, QSV, AMF, VideoToolbox, Vulkan");
+    println!("Containers:");
+    for container in &capabilities.containers {
+        println!(
+            "  {:<10} .{:<5} {}",
+            container.muxer, container.extension, container.label
+        );
+    }
+
+    if !capabilities.warnings.is_empty() {
+        println!();
+        println!("Warnings:");
+        for warning in &capabilities.warnings {
+            println!("  {warning}");
+        }
+    }
+    println!();
+    println!("Default encoder/device choices are stored under:");
+    if let Some(directory) = std::env::var_os("MEDIAMILL_CONFIG_DIR") {
+        println!(
+            "  {}",
+            PathBuf::from(directory).join("defaults.json").display()
+        );
+    } else if let Some(directory) = std::env::var_os("XDG_CONFIG_HOME") {
+        println!(
+            "  {}",
+            PathBuf::from(directory)
+                .join("mediamill/defaults.json")
+                .display()
+        );
+    } else if let Some(home) = std::env::var_os("HOME") {
+        println!(
+            "  {}",
+            PathBuf::from(home)
+                .join(".config/mediamill/defaults.json")
+                .display()
+        );
+    } else {
+        println!("  unavailable (set XDG_CONFIG_HOME or HOME)");
+    }
 }
 
 fn resolve_start(path: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {

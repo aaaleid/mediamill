@@ -1,8 +1,11 @@
 //! Command construction and the background batch runner.
 
+use crate::capabilities::Backend;
+use crate::config::{
+    AudioMode, ImageFormatInfo, ImageFormatKind, MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, VideoConfig,
+};
 use crate::media::{MediaInfo, MediaKind, is_avif, probe};
-use crate::plan::{AudioMode, Job, MAX_CRF, MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, same_file};
-use crate::profiles::{ImageProfile, ImageProfileKind};
+use crate::plan::{Job, same_file};
 use crate::tools::on_path;
 use std::env;
 use std::ffi::OsString;
@@ -171,7 +174,7 @@ fn encode_video(
     let (log_path, log_file) = create_log_file()?;
     let log = TempPath::new(log_path);
 
-    let mut command = build_video_command(job, &info, output_temp.path());
+    let mut command = build_video_command(job, &info, output_temp.path())?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -214,7 +217,8 @@ fn encode_image(
     ensure_parent(&job.target)?;
 
     let options = &job.options;
-    let profile = options.image_profile;
+    let image = &options.image;
+    let format = image.format.info();
     let parent = job.target.parent().unwrap_or_else(|| Path::new("."));
     let extension = job
         .target
@@ -251,15 +255,15 @@ fn encode_image(
         .map(TempPath::path)
         .unwrap_or(job.source.as_path());
 
-    match profile.kind {
-        ImageProfileKind::Avif => {
-            let quality = clamp_image_quality(options.image_quality);
+    match format.kind {
+        ImageFormatKind::Avif => {
+            let quality = clamp_image_quality(image.quality);
             if on_path("avifenc") && on_path("magick") {
                 let preprocessed = TempPath::new(temp_path_in(parent, "png"));
                 let preprocess = build_magick_preprocess_command(
                     input,
                     preprocessed.path(),
-                    options.image_max_edge,
+                    image.max_edge,
                     options.strip_metadata,
                 );
                 let run = run_command(preprocess, cancel)?;
@@ -292,7 +296,7 @@ fn encode_image(
                     input,
                     target_temp.path(),
                     quality,
-                    options.image_max_edge,
+                    image.max_edge,
                     options.strip_metadata,
                 );
                 let run = run_command(command, cancel)?;
@@ -304,18 +308,18 @@ fn encode_image(
                 }
             }
         }
-        ImageProfileKind::Webp | ImageProfileKind::Jpeg | ImageProfileKind::Png => {
+        ImageFormatKind::Webp | ImageFormatKind::Jpeg | ImageFormatKind::Png => {
             require_tool(
                 "magick",
                 "ImageMagick 7 (`magick`) is required for image conversion.",
             )?;
-            let quality = clamp_image_quality(options.image_quality);
+            let quality = clamp_image_quality(image.quality);
             let command = build_magick_command(
                 input,
                 target_temp.path(),
-                &profile,
+                format,
                 quality,
-                options.image_max_edge,
+                image.max_edge,
                 options.strip_metadata,
             );
             let run = run_command(command, cancel)?;
@@ -366,28 +370,52 @@ fn clamp_image_quality(quality: u8) -> u8 {
     quality.clamp(MIN_IMAGE_QUALITY, MAX_IMAGE_QUALITY)
 }
 
-fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Command {
-    let options = &job.options;
-    let profile = options.video_profile;
-    let crf = options.video_crf.min(MAX_CRF);
+struct VideoPipeline {
+    before_input: Vec<String>,
+    encoder_args: Vec<String>,
+    filters: Vec<String>,
+    pixel_format: Option<String>,
+}
+
+fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Result<Command, String> {
+    let video = &job.options.video;
+    let pipeline = build_video_pipeline(video, info)?;
     let mut command = Command::new("ffmpeg");
-    command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]);
-    command.arg(&job.source);
+    command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    command.args(&pipeline.before_input);
+    command.arg("-i").arg(&job.source);
     command.args(["-map", "0:v:0", "-map", "0:a?"]);
 
-    if let Some(max_edge) = options.video_max_edge {
-        command.arg("-vf").arg(scale_filter(max_edge));
+    if !pipeline.filters.is_empty() {
+        command.arg("-vf").arg(pipeline.filters.join(","));
     }
 
-    command.args(["-c:v", profile.codec, "-preset", profile.preset, "-crf"]);
-    command.arg(crf.to_string());
-    command.args(["-pix_fmt", profile.pixel_format]);
-    command.args(profile.extra_args);
+    command.args(["-c:v", &video.encoder]);
+    command.args(&pipeline.encoder_args);
+    if video.encoder.ends_with("_videotoolbox") {
+        command.args(["-allow_sw", "0"]);
+    }
+    for (name, value) in &video.options {
+        command.arg(format!("-{name}")).arg(value);
+    }
+    if let Some(pixel_format) = &pipeline.pixel_format {
+        command.args(["-pix_fmt", pixel_format]);
+    }
 
     if !info.audio_codecs.is_empty() {
-        match options.audio {
+        match video.audio {
             AudioMode::Auto => {
-                if info.audio_codecs.iter().all(|codec| codec == "aac") {
+                if matches!(video.container.as_str(), "webm" | "ogg") {
+                    if info
+                        .audio_codecs
+                        .iter()
+                        .all(|codec| matches!(codec.as_str(), "opus" | "vorbis"))
+                    {
+                        command.args(["-c:a", "copy"]);
+                    } else {
+                        command.args(["-c:a", "libopus", "-b:a", "160k"]);
+                    }
+                } else if info.audio_codecs.iter().all(|codec| codec == "aac") {
                     command.args(["-c:a", "copy"]);
                 } else {
                     command.args(["-c:a", "aac", "-b:a", "256k"]);
@@ -396,29 +424,217 @@ fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Command {
             AudioMode::Aac256 => {
                 command.args(["-c:a", "aac", "-b:a", "256k"]);
             }
+            AudioMode::Opus160 => {
+                command.args(["-c:a", "libopus", "-b:a", "160k"]);
+            }
             AudioMode::Mute => {
                 command.arg("-an");
             }
         }
-    } else if options.audio == AudioMode::Mute {
+    } else if video.audio == AudioMode::Mute {
         command.arg("-an");
     }
 
-    if options.strip_metadata {
+    if job.options.strip_metadata {
         command.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
     } else {
         command.args(["-map_metadata", "0"]);
     }
 
-    command.args(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]);
+    command.arg("-f").arg(&video.container);
+    if matches!(video.container.as_str(), "mp4" | "mov" | "3gp") {
+        command.args(["-movflags", "+faststart"]);
+    }
+    command.args(["-progress", "pipe:1", "-nostats"]);
     command.arg(output);
-    command
+    Ok(command)
+}
+
+fn build_video_pipeline(video: &VideoConfig, info: &MediaInfo) -> Result<VideoPipeline, String> {
+    let backend = Backend::from_encoder_name(&video.encoder);
+    let device = video.device.as_ref();
+    let mut pipeline = VideoPipeline {
+        before_input: Vec::new(),
+        encoder_args: Vec::new(),
+        filters: Vec::new(),
+        pixel_format: video.pixel_format.clone(),
+    };
+
+    match backend {
+        Backend::Software => {
+            apply_software_scale(video, &mut pipeline);
+        }
+        Backend::Nvenc => {
+            let device = device.ok_or_else(|| "NVENC encoder requires a device".to_string())?;
+            let numeric = device.id.parse::<u32>().ok();
+            let context_needed = video.decode_hw || (video.scale_hw && video.max_edge.is_some());
+            let mut location_hw = video.decode_hw;
+
+            if context_needed {
+                pipeline.before_input.push("-init_hw_device".to_string());
+                pipeline.before_input.push(match numeric {
+                    Some(index) => format!("cuda=mediamill_hw:{index}"),
+                    None => "cuda=mediamill_hw".to_string(),
+                });
+                pipeline.before_input.push("-filter_hw_device".to_string());
+                pipeline.before_input.push("mediamill_hw".to_string());
+                if video.decode_hw {
+                    pipeline.before_input.extend([
+                        "-hwaccel".to_string(),
+                        "cuda".to_string(),
+                        "-hwaccel_device".to_string(),
+                        "mediamill_hw".to_string(),
+                        "-hwaccel_output_format".to_string(),
+                        "cuda".to_string(),
+                    ]);
+                }
+            }
+
+            if let Some(max_edge) = video.max_edge {
+                if video.scale_hw {
+                    if !location_hw {
+                        pipeline.filters.push(format!(
+                            "format={},hwupload_cuda",
+                            upload_pixel_format(info)
+                        ));
+                        location_hw = true;
+                    }
+                    pipeline
+                        .filters
+                        .push(hw_scale_filter("scale_cuda", max_edge));
+                } else {
+                    ensure_software_frames(&mut pipeline, &mut location_hw, info);
+                    pipeline.filters.push(scale_filter(max_edge));
+                }
+            }
+
+            if !location_hw {
+                if let Some(index) = numeric {
+                    pipeline
+                        .encoder_args
+                        .extend(["-gpu".to_string(), index.to_string()]);
+                }
+                pipeline.pixel_format = video.pixel_format.clone();
+            } else {
+                pipeline.pixel_format = None;
+                pipeline.encoder_args.clear();
+            }
+        }
+        Backend::Vaapi => {
+            let device = device.ok_or_else(|| "VAAPI encoder requires a device".to_string())?;
+            let mut location_hw = video.decode_hw;
+            pipeline.before_input.push("-init_hw_device".to_string());
+            pipeline.before_input.push(if device.id == "system" {
+                "vaapi=mediamill_hw".to_string()
+            } else {
+                format!("vaapi=mediamill_hw:{}", device.id)
+            });
+            pipeline.before_input.push("-filter_hw_device".to_string());
+            pipeline.before_input.push("mediamill_hw".to_string());
+
+            if video.decode_hw {
+                pipeline.before_input.extend([
+                    "-hwaccel".to_string(),
+                    "vaapi".to_string(),
+                    "-hwaccel_device".to_string(),
+                    "mediamill_hw".to_string(),
+                    "-hwaccel_output_format".to_string(),
+                    "vaapi".to_string(),
+                ]);
+            }
+
+            if let Some(max_edge) = video.max_edge {
+                if video.scale_hw {
+                    if !location_hw {
+                        pipeline
+                            .filters
+                            .push(format!("format={},hwupload", upload_pixel_format(info)));
+                        location_hw = true;
+                    }
+                    pipeline
+                        .filters
+                        .push(hw_scale_filter("scale_vaapi", max_edge));
+                } else {
+                    ensure_software_frames(&mut pipeline, &mut location_hw, info);
+                    pipeline.filters.push(scale_filter(max_edge));
+                }
+            }
+
+            if !location_hw {
+                pipeline
+                    .filters
+                    .push(format!("format={},hwupload", upload_pixel_format(info)));
+            }
+            pipeline.pixel_format = None;
+        }
+        Backend::Qsv => {
+            let device = device.ok_or_else(|| "QSV encoder requires a device".to_string())?;
+            if device.id != "system" {
+                pipeline.before_input.push("-qsv_device".to_string());
+                pipeline.before_input.push(device.id.clone());
+            }
+            apply_software_scale(video, &mut pipeline);
+        }
+        Backend::Amf => {
+            let _device = device.ok_or_else(|| "AMF encoder requires a device".to_string())?;
+            apply_software_scale(video, &mut pipeline);
+        }
+        Backend::VideoToolbox => {
+            let _device =
+                device.ok_or_else(|| "VideoToolbox encoder requires a device".to_string())?;
+            apply_software_scale(video, &mut pipeline);
+        }
+        Backend::Vulkan => {
+            let _device = device.ok_or_else(|| "Vulkan encoder requires a device".to_string())?;
+            apply_software_scale(video, &mut pipeline);
+            pipeline.before_input.push("-init_hw_device".to_string());
+            pipeline
+                .before_input
+                .push("vulkan=mediamill_hw".to_string());
+            pipeline.before_input.push("-filter_hw_device".to_string());
+            pipeline.before_input.push("mediamill_hw".to_string());
+            pipeline
+                .filters
+                .push(format!("format={},hwupload", upload_pixel_format(info)));
+            pipeline.pixel_format = None;
+        }
+    }
+
+    Ok(pipeline)
+}
+
+fn apply_software_scale(video: &VideoConfig, pipeline: &mut VideoPipeline) {
+    if let Some(max_edge) = video.max_edge {
+        pipeline.filters.push(scale_filter(max_edge));
+    }
+}
+
+fn ensure_software_frames(pipeline: &mut VideoPipeline, location_hw: &mut bool, info: &MediaInfo) {
+    if *location_hw {
+        pipeline
+            .filters
+            .push(format!("hwdownload,format={}", upload_pixel_format(info)));
+        *location_hw = false;
+    }
+}
+
+fn upload_pixel_format(info: &MediaInfo) -> &'static str {
+    let Some(format) = info.pixel_format.as_deref() else {
+        return "nv12";
+    };
+    if format.contains("12") {
+        "p012le"
+    } else if format.contains("10") {
+        "p010le"
+    } else {
+        "nv12"
+    }
 }
 
 fn build_magick_command(
     input: &Path,
     output: &Path,
-    profile: &ImageProfile,
+    format: &ImageFormatInfo,
     quality: u8,
     max_edge: Option<u32>,
     strip: bool,
@@ -436,20 +652,20 @@ fn build_magick_command(
         command.arg("-strip");
     }
 
-    match profile.kind {
-        ImageProfileKind::Jpeg => {
+    match format.kind {
+        ImageFormatKind::Jpeg => {
             command.args(["-background", "white", "-alpha", "remove", "-alpha", "off"]);
             command.arg("-quality").arg(quality.to_string());
             command.args(["-sampling-factor", "4:2:0", "-interlace", "Plane"]);
         }
-        ImageProfileKind::Webp => {
+        ImageFormatKind::Webp => {
             command.arg("-quality").arg(quality.to_string());
             command.args(["-define", "webp:method=6"]);
         }
-        ImageProfileKind::Png => {
+        ImageFormatKind::Png => {
             command.args(["-define", "png:compression-level=9"]);
         }
-        ImageProfileKind::Avif => {}
+        ImageFormatKind::Avif => {}
     }
 
     command.arg(output);
@@ -515,6 +731,13 @@ fn scale_filter(max_edge: u32) -> String {
     format!(
         "scale='min(iw,{max_edge})':'min(ih,{max_edge})':\
          force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+    )
+}
+
+fn hw_scale_filter(filter: &str, max_edge: u32) -> String {
+    format!(
+        "{filter}=w='min(iw,{max_edge})':h='min(ih,{max_edge})':\
+         force_original_aspect_ratio=1:force_divisible_by=2"
     )
 }
 
@@ -728,9 +951,10 @@ impl Drop for TempPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capabilities::{Backend, Capabilities, PipelineDevice};
+    use crate::config::ImageFormatKind;
     use crate::media::MediaKind;
     use crate::plan::{EncodeOptions, Job};
-    use crate::profiles::{IMAGE_PROFILES, VIDEO_PROFILES};
     use std::path::PathBuf;
 
     fn job_for(kind: MediaKind, options: EncodeOptions) -> Job {
@@ -742,13 +966,18 @@ mod tests {
         }
     }
 
-    fn video_job(profile_index: usize) -> Job {
-        let options = EncodeOptions {
-            video_profile: VIDEO_PROFILES[profile_index],
-            video_crf: VIDEO_PROFILES[profile_index].default_crf,
-            ..EncodeOptions::default()
-        };
+    fn video_job() -> Job {
+        let options = EncodeOptions::initial(&Capabilities::fixture());
         job_for(MediaKind::Video, options)
+    }
+
+    fn device(backend: Backend, id: &str) -> PipelineDevice {
+        PipelineDevice {
+            backend,
+            id: id.to_string(),
+            label: "Test device".to_string(),
+            detail: "Test detail".to_string(),
+        }
     }
 
     fn command_args(command: &Command) -> Vec<String> {
@@ -771,83 +1000,88 @@ mod tests {
         MediaInfo {
             duration: Some(10.0),
             audio_codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
+            pixel_format: Some("yuv420p".to_string()),
             ..MediaInfo::default()
         }
     }
 
     #[test]
-    fn av1_archive_command_keeps_audio_and_sets_quality() {
-        let command = build_video_command(
-            &video_job(0),
-            &info_with_audio(&["aac"]),
-            Path::new("out.mp4"),
-        );
+    fn software_encoder_passes_ffmpeg_options_and_pixel_format() {
+        let mut job = video_job();
+        job.options
+            .video
+            .options
+            .insert("preset".to_string(), "8".to_string());
+        job.options
+            .video
+            .options
+            .insert("crf".to_string(), "24".to_string());
+        job.options.video.pixel_format = Some("yuv420p10le".to_string());
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
         let args = command_args(&command);
-        assert!(contains_sequence(
-            &args,
-            &[
-                "-c:v",
-                "libsvtav1",
-                "-preset",
-                "6",
-                "-crf",
-                "24",
-                "-pix_fmt",
-                "yuv420p10le"
-            ]
-        ));
-        assert!(contains_sequence(&args, &["-svtav1-params", "tune=0"]));
+        assert!(contains_sequence(&args, &["-c:v", "libsvtav1"]));
+        assert!(contains_sequence(&args, &["-crf", "24"]));
+        assert!(contains_sequence(&args, &["-preset", "8"]));
+        assert!(contains_sequence(&args, &["-pix_fmt", "yuv420p10le"]));
         assert!(contains_sequence(&args, &["-c:a", "copy"]));
         assert!(contains_sequence(&args, &["-progress", "pipe:1"]));
         assert!(!args.iter().any(|arg| arg == "-vf"));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
         assert_eq!(args.last().unwrap(), "out.mp4");
     }
 
     #[test]
     fn non_aac_audio_is_transcoded_unless_muted() {
         let info = info_with_audio(&["opus"]);
-        let mut job = video_job(0);
-        let command = build_video_command(&job, &info, Path::new("out.mp4"));
+        let mut job = video_job();
+        let command = build_video_command(&job, &info, Path::new("out.mp4")).unwrap();
         let args = command_args(&command);
         assert!(contains_sequence(&args, &["-c:a", "aac", "-b:a", "256k"]));
         assert!(!contains_sequence(&args, &["-c:a", "copy"]));
 
-        job.options.audio = AudioMode::Mute;
-        let command = build_video_command(&job, &info, Path::new("out.mp4"));
+        job.options.video.audio = AudioMode::Mute;
+        let command = build_video_command(&job, &info, Path::new("out.mp4")).unwrap();
         let args = command_args(&command);
         assert!(args.iter().any(|arg| arg == "-an"));
     }
 
     #[test]
-    fn hevc_and_h264_commands_use_the_right_bit_depth() {
-        let hevc = build_video_command(
-            &video_job(2),
-            &info_with_audio(&["aac"]),
-            Path::new("out.mp4"),
-        );
-        let args = command_args(&hevc);
-        assert!(args.iter().any(|arg| arg == "libx265"));
-        assert!(args.iter().any(|arg| arg == "yuv420p10le"));
-        assert!(contains_sequence(&args, &["-tag:v", "hvc1"]));
-
-        let h264 = build_video_command(
-            &video_job(3),
-            &info_with_audio(&["aac"]),
-            Path::new("out.mp4"),
-        );
-        let args = command_args(&h264);
-        assert!(args.iter().any(|arg| arg == "libx264"));
-        assert!(args.iter().any(|arg| arg == "yuv420p"));
-        assert!(!args.iter().any(|arg| arg == "yuv420p10le"));
+    fn webm_auto_audio_uses_opus_for_non_opus_sources() {
+        let mut job = video_job();
+        job.options.video.container = "webm".to_string();
+        job.options.video.container_extension = "webm".to_string();
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.webm")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(
+            &args,
+            &["-c:a", "libopus", "-b:a", "160k"]
+        ));
+        assert!(contains_sequence(&args, &["-f", "webm"]));
+        assert!(!args.iter().any(|arg| arg == "-movflags"));
     }
 
     #[test]
-    fn scaling_and_metadata_stripping_are_optional() {
-        let mut job = video_job(0);
-        job.options.video_max_edge = Some(1080);
+    fn explicit_opus_mode_is_passed_through() {
+        let mut job = video_job();
+        job.options.video.audio = AudioMode::Opus160;
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(
+            &args,
+            &["-c:a", "libopus", "-b:a", "160k"]
+        ));
+    }
+
+    #[test]
+    fn software_scaling_and_metadata_stripping_are_optional() {
+        let mut job = video_job();
+        job.options.video.max_edge = Some(1080);
         job.options.strip_metadata = true;
-        job.options.overwrite = true;
-        let command = build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4"));
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
         let args = command_args(&command);
         assert!(contains_sequence(
             &args,
@@ -860,12 +1094,259 @@ mod tests {
     }
 
     #[test]
-    fn magick_profiles_use_their_quality_and_format_options() {
-        let jpeg = IMAGE_PROFILES[2];
+    fn nvenc_request_uses_device_and_encoder_native_options() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_nvenc".to_string();
+        job.options.video.device = Some(device(Backend::Nvenc, "0"));
+        job.options
+            .video
+            .options
+            .insert("rc".to_string(), "vbr".to_string());
+        job.options
+            .video
+            .options
+            .insert("cq".to_string(), "19".to_string());
+        job.options.video.pixel_format = Some("p010le".to_string());
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-c:v", "av1_nvenc"]));
+        assert!(contains_sequence(&args, &["-gpu", "0"]));
+        assert!(contains_sequence(&args, &["-rc", "vbr"]));
+        assert!(contains_sequence(&args, &["-cq", "19"]));
+        assert!(contains_sequence(&args, &["-pix_fmt", "p010le"]));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+        assert!(!args.iter().any(|arg| arg == "-vf"));
+    }
+
+    #[test]
+    fn nvenc_hardware_decode_and_scale_stay_on_one_device() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_nvenc".to_string();
+        job.options.video.device = Some(device(Backend::Nvenc, "0"));
+        job.options.video.decode_hw = true;
+        job.options.video.scale_hw = true;
+        job.options.video.max_edge = Some(1080);
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(
+            &args,
+            &["-init_hw_device", "cuda=mediamill_hw:0"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &["-filter_hw_device", "mediamill_hw"]
+        ));
+        assert!(contains_sequence(&args, &["-hwaccel", "cuda"]));
+        assert!(contains_sequence(
+            &args,
+            &["-hwaccel_device", "mediamill_hw"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &["-hwaccel_output_format", "cuda"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &[
+                "-vf",
+                "scale_cuda=w='min(iw,1080)':h='min(ih,1080)':force_original_aspect_ratio=1:force_divisible_by=2"
+            ]
+        ));
+        assert!(!args.iter().any(|arg| arg == "-gpu"));
+        assert!(!args.iter().any(|arg| arg == "-pix_fmt"));
+    }
+
+    #[test]
+    fn nvenc_software_decode_can_upload_for_hardware_scaling() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_nvenc".to_string();
+        job.options.video.device = Some(device(Backend::Nvenc, "0"));
+        job.options.video.scale_hw = true;
+        job.options.video.max_edge = Some(720);
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(
+            &args,
+            &["-init_hw_device", "cuda=mediamill_hw:0"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &["-filter_hw_device", "mediamill_hw"]
+        ));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+        assert!(contains_sequence(
+            &args,
+            &[
+                "-vf",
+                "format=nv12,hwupload_cuda,scale_cuda=w='min(iw,720)':h='min(ih,720)':force_original_aspect_ratio=1:force_divisible_by=2"
+            ]
+        ));
+        assert!(!args.iter().any(|arg| arg == "-gpu"));
+    }
+
+    #[test]
+    fn nvenc_hardware_decode_with_software_scale_downloads_explicitly() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_nvenc".to_string();
+        job.options.video.device = Some(device(Backend::Nvenc, "0"));
+        job.options.video.decode_hw = true;
+        job.options.video.scale_hw = false;
+        job.options.video.max_edge = Some(720);
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(
+            &args,
+            &[
+                "-vf",
+                "hwdownload,format=nv12,scale='min(iw,720)':'min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+            ]
+        ));
+        assert!(contains_sequence(&args, &["-gpu", "0"]));
+    }
+
+    #[test]
+    fn vaapi_encode_uploads_software_frames() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_vaapi".to_string();
+        job.options.video.device = Some(device(Backend::Vaapi, "/dev/dri/renderD129"));
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(
+            &args,
+            &["-init_hw_device", "vaapi=mediamill_hw:/dev/dri/renderD129"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &["-filter_hw_device", "mediamill_hw"]
+        ));
+        assert!(contains_sequence(&args, &["-vf", "format=nv12,hwupload"]));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    #[test]
+    fn vaapi_hardware_decode_and_scale_use_one_device() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_vaapi".to_string();
+        job.options.video.device = Some(device(Backend::Vaapi, "/dev/dri/renderD129"));
+        job.options.video.decode_hw = true;
+        job.options.video.scale_hw = true;
+        job.options.video.max_edge = Some(1080);
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-hwaccel", "vaapi"]));
+        assert!(contains_sequence(
+            &args,
+            &["-hwaccel_device", "mediamill_hw"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &["-hwaccel_output_format", "vaapi"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &[
+                "-vf",
+                "scale_vaapi=w='min(iw,1080)':h='min(ih,1080)':force_original_aspect_ratio=1:force_divisible_by=2"
+            ]
+        ));
+    }
+
+    #[test]
+    fn videotoolbox_disables_software_fallback() {
+        let mut job = video_job();
+        job.options.video.encoder = "h264_videotoolbox".to_string();
+        job.options.video.device = Some(device(Backend::VideoToolbox, "system"));
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-c:v", "h264_videotoolbox"]));
+        assert!(contains_sequence(&args, &["-allow_sw", "0"]));
+    }
+
+    #[test]
+    fn qsv_encoder_selects_a_render_node() {
+        let mut job = video_job();
+        job.options.video.encoder = "h264_qsv".to_string();
+        job.options.video.device = Some(device(Backend::Qsv, "/dev/dri/renderD128"));
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-c:v", "h264_qsv"]));
+        assert!(contains_sequence(
+            &args,
+            &["-qsv_device", "/dev/dri/renderD128"]
+        ));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    #[test]
+    fn amf_encoder_uses_software_frames_and_pixel_format() {
+        let mut job = video_job();
+        job.options.video.encoder = "h264_amf".to_string();
+        job.options.video.device = Some(device(Backend::Amf, "system"));
+        job.options.video.pixel_format = Some("nv12".to_string());
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-c:v", "h264_amf"]));
+        assert!(contains_sequence(&args, &["-pix_fmt", "nv12"]));
+        assert!(!args.iter().any(|arg| arg == "-init_hw_device"));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    #[test]
+    fn vulkan_encoder_uploads_software_frames() {
+        let mut job = video_job();
+        job.options.video.encoder = "av1_vulkan".to_string();
+        job.options.video.device = Some(device(Backend::Vulkan, "system"));
+        job.options.video.max_edge = Some(720);
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-c:v", "av1_vulkan"]));
+        assert!(contains_sequence(
+            &args,
+            &["-init_hw_device", "vulkan=mediamill_hw"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &["-filter_hw_device", "mediamill_hw"]
+        ));
+        assert!(contains_sequence(
+            &args,
+            &[
+                "-vf",
+                "scale='min(iw,720)':'min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,format=nv12,hwupload"
+            ]
+        ));
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    #[test]
+    fn container_controls_muxer_and_faststart() {
+        let mut job = video_job();
+        job.options.video.container = "matroska".to_string();
+        job.options.video.container_extension = "mkv".to_string();
+        let command =
+            build_video_command(&job, &info_with_audio(&["aac"]), Path::new("out.mkv")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-f", "matroska"]));
+        assert!(!args.iter().any(|arg| arg == "-movflags"));
+    }
+
+    #[test]
+    fn magick_formats_use_their_quality_and_format_options() {
+        let jpeg = ImageFormatKind::Jpeg.info();
         let command = build_magick_command(
             Path::new("in.png"),
             Path::new("out.jpg"),
-            &jpeg,
+            jpeg,
             80,
             Some(1200),
             true,
@@ -879,11 +1360,11 @@ mod tests {
         assert!(contains_sequence(&args, &["-background", "white"]));
         assert!(contains_sequence(&args, &["-sampling-factor", "4:2:0"]));
 
-        let webp = IMAGE_PROFILES[1];
+        let webp = ImageFormatKind::Webp.info();
         let command = build_magick_command(
             Path::new("in.jpg"),
             Path::new("out.webp"),
-            &webp,
+            webp,
             82,
             None,
             false,
@@ -893,11 +1374,11 @@ mod tests {
         assert!(contains_sequence(&args, &["-define", "webp:method=6"]));
         assert!(!args.iter().any(|arg| arg == "-resize"));
 
-        let png = IMAGE_PROFILES[3];
+        let png = ImageFormatKind::Png.info();
         let command = build_magick_command(
             Path::new("in.webp"),
             Path::new("out.png"),
-            &png,
+            png,
             10,
             None,
             false,
