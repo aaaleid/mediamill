@@ -408,14 +408,18 @@ matter, not just the picture.
 Each release adds versioned captures from the release binary. The screenshots use
 synthetic demo media only and contain no personal paths or files.
 
-![MediaMill 0.5.0 main interface after recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.0/docs/screenshots/v0.5.0-main.png)
+![MediaMill 0.5.1 main interface after recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.1/docs/screenshots/v0.5.1-main.png)
 
-![MediaMill 0.5.0 help showing recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.0/docs/screenshots/v0.5.0-help.png)
+![MediaMill 0.5.1 help showing recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.1/docs/screenshots/v0.5.1-help.png)
 
-![MediaMill 0.5.0 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.0/docs/screenshots/v0.5.0-codec-picker.png)
+![MediaMill 0.5.1 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.1/docs/screenshots/v0.5.1-codec-picker.png)
 
-The previous 0.4.0, 0.3.0, and 0.2.0 captures remain archived under
+The previous 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived under
 `docs/screenshots/`.
+
+The screenshot files stay in the repository and are excluded from the published
+crate. The links above use tag-pinned raw GitHub URLs, so the README still renders
+the correct images on crates.io.
 
 ## Development
 

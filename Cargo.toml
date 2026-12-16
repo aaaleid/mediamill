@@ -1,6 +1,6 @@
 [package]
 name = "mediamill"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.85"
 description = "A terminal UI for converting and compressing videos and images"
@@ -9,6 +9,7 @@ repository = "https://github.com/aaaleid/mediamill"
 readme = "README.md"
 keywords = ["tui", "video", "image", "ffmpeg", "compression"]
 categories = ["command-line-utilities", "multimedia::video"]
+exclude = ["docs/screenshots"]
 
 [dependencies]
 anyhow = "1.0"
