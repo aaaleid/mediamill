@@ -363,7 +363,7 @@ impl Backend {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeOptions {
     pub video: VideoConfig,
     pub image: ImageConfig,

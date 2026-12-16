@@ -9,15 +9,18 @@ use crate::config::{
 use crate::engine::{CANCELLED_MESSAGE, Engine, EngineEvent, JobOutcome};
 use crate::media::{MediaKind, format_bytes, media_kind};
 use crate::plan::{Job, Skipped, plan_jobs};
+use crate::presets;
 use crate::tools::Tools;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
+
+const SAVE_PRESET_VALUE: &str = "\u{0}save";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -59,6 +62,7 @@ pub enum Setting {
     MaxEdge,
     PixelFormat,
     EncoderOptions,
+    Preset,
     Container,
     Audio,
     ImageFormat,
@@ -69,7 +73,8 @@ pub enum Setting {
     StripMetadata,
 }
 
-pub const SETTINGS: [Setting; 16] = [
+pub const SETTINGS: [Setting; 17] = [
+    Setting::Preset,
     Setting::VideoCodec,
     Setting::VideoEncoder,
     Setting::PipelineDevice,
@@ -99,6 +104,7 @@ impl Setting {
             Setting::MaxEdge => "Video max edge",
             Setting::PixelFormat => "Pixel format",
             Setting::EncoderOptions => "Encoder options",
+            Setting::Preset => "Preset",
             Setting::Container => "Container",
             Setting::Audio => "Audio",
             Setting::ImageFormat => "Image format",
@@ -137,6 +143,10 @@ pub enum Overlay {
     Picker(PickerState),
     EncoderOptions {
         cursor: usize,
+    },
+    SavePreset {
+        input: String,
+        error: Option<String>,
     },
     EditOption {
         cursor: usize,
@@ -182,6 +192,10 @@ pub struct App {
     pub image: ImageConfig,
     saved_video_choices: SavedDefaults,
     defaults_path: Option<PathBuf>,
+    presets: BTreeMap<String, EncodeOptions>,
+    presets_path: Option<PathBuf>,
+    preset_store_error: Option<String>,
+    active_preset: Option<String>,
     pub output_dir: String,
     pub overwrite: bool,
     pub strip_metadata: bool,
@@ -236,10 +250,15 @@ impl App {
         )?;
         app.defaults_path = default_defaults_path();
         app.load_saved_video_choices();
+        app.presets_path = default_presets_path();
+        app.reload_presets();
         let codec = app.video.codec.clone();
         app.apply_saved_video_choice(&codec);
         app.status = app.ready_status();
-        app.status_kind = if app.has_core_tool_gap() || app.capabilities.encoders.is_empty() {
+        app.status_kind = if app.has_core_tool_gap()
+            || app.capabilities.encoders.is_empty()
+            || app.preset_store_error.is_some()
+        {
             StatusKind::Warn
         } else {
             StatusKind::Info
@@ -277,6 +296,10 @@ impl App {
             image,
             saved_video_choices: SavedDefaults::default(),
             defaults_path: None,
+            presets: BTreeMap::new(),
+            presets_path: None,
+            preset_store_error: None,
+            active_preset: None,
             output_dir: if output_dir.trim().is_empty() {
                 DEFAULT_OUTPUT_DIR.to_string()
             } else {
@@ -351,6 +374,8 @@ impl App {
             )
         } else if self.capabilities.encoders.is_empty() {
             "FFmpeg reported no video encoders. Press ? for details.".to_string()
+        } else if self.preset_store_error.is_some() {
+            "Ready. The preset file could not be read; open Preset for details.".to_string()
         } else if !self.tools.avifenc {
             "Ready. avifenc was not found; AVIF images will use the FFmpeg fallback.".to_string()
         } else {
@@ -442,6 +467,96 @@ impl App {
         true
     }
 
+    fn reload_presets(&mut self) {
+        let Some(path) = &self.presets_path else {
+            return;
+        };
+        match presets::load(path) {
+            Ok(store) => {
+                self.presets = store.presets;
+                self.preset_store_error = None;
+            }
+            Err(error) => self.preset_store_error = Some(error),
+        }
+    }
+
+    fn validate_preset(&self, options: &EncodeOptions) -> Result<(), String> {
+        options.video.validate_static(&self.capabilities)
+    }
+
+    fn preset_summary(&self, options: &EncodeOptions) -> String {
+        let container = self
+            .capabilities
+            .container(&options.video.container)
+            .map(|container| container.label.as_str())
+            .unwrap_or(&options.video.container);
+        format!(
+            "{} · {} · {} · {}",
+            codec_label(&options.video.codec),
+            options.video.encoder,
+            container,
+            options.image.format.info().label
+        )
+    }
+
+    fn preset_detail(&self, options: &EncodeOptions) -> String {
+        if let Err(error) = self.validate_preset(options) {
+            return format!("Cannot load: {error}");
+        }
+        [
+            self.preset_summary(options),
+            format!("Output folder: {}", options.output_dir),
+            format!(
+                "Overwrite: {} · Strip metadata: {}",
+                yes_no(options.overwrite),
+                yes_no(options.strip_metadata)
+            ),
+            "Loading validates this preset against this FFmpeg build and machine.".to_string(),
+        ]
+        .join("\n")
+    }
+
+    fn load_preset(&mut self, name: &str) -> Result<(), String> {
+        let Some(options) = self.presets.get(name).cloned() else {
+            return Err(format!("preset {name} is not available"));
+        };
+        self.validate_preset(&options)?;
+        let mut options = options;
+        if let Some(container) = self.capabilities.container(&options.video.container) {
+            options.video.container_extension = container.extension.clone();
+        }
+        options.image.quality = options
+            .image
+            .quality
+            .clamp(MIN_IMAGE_QUALITY, MAX_IMAGE_QUALITY);
+        if options.output_dir.trim().is_empty() {
+            options.output_dir = DEFAULT_OUTPUT_DIR.to_string();
+        }
+
+        self.video = options.video;
+        self.image = options.image;
+        self.output_dir = options.output_dir;
+        self.overwrite = options.overwrite;
+        self.strip_metadata = options.strip_metadata;
+        self.active_preset = Some(name.to_string());
+        Ok(())
+    }
+
+    fn save_preset(&mut self, name: &str) -> Result<(), String> {
+        let options = self.options();
+        self.validate_preset(&options)?;
+        let Some(path) = self.presets_path.clone() else {
+            return Err("No config directory is available for presets.".to_string());
+        };
+        let mut store = presets::load(&path)?;
+        store.presets.insert(name.to_string(), options);
+        presets::save(&path, &store)?;
+        self.presets = store.presets;
+        self.preset_store_error = None;
+        self.active_preset = Some(name.to_string());
+        Ok(())
+    }
+
     fn ensure_encoder_details(&mut self, name: &str) -> bool {
         if self.encoder_details.contains_key(name) {
             return true;
@@ -488,6 +603,8 @@ impl App {
                     self.output_input.push_str(&text);
                 } else if let Overlay::EditOption { input, .. } = &mut self.overlay {
                     input.push_str(&text);
+                } else if let Overlay::SavePreset { input, .. } = &mut self.overlay {
+                    input.push_str(&text);
                 }
             }
             _ => {}
@@ -521,6 +638,10 @@ impl App {
         }
         if matches!(&self.overlay, Overlay::EncoderOptions { .. }) {
             self.handle_encoder_options_key(key);
+            return;
+        }
+        if matches!(&self.overlay, Overlay::SavePreset { .. }) {
+            self.handle_save_preset_key(key);
             return;
         }
         if matches!(&self.overlay, Overlay::EditOption { .. }) {
@@ -724,6 +845,68 @@ impl App {
             return Err(format!("option {name} is no longer available"));
         };
         validate_option_value(&option, value)
+    }
+
+    fn open_save_preset_editor(&mut self) {
+        self.overlay = Overlay::SavePreset {
+            input: self.active_preset.clone().unwrap_or_default(),
+            error: None,
+        };
+    }
+
+    fn handle_save_preset_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Enter => {
+                let input = match &self.overlay {
+                    Overlay::SavePreset { input, .. } => input.clone(),
+                    _ => return,
+                };
+                let name = input.trim().to_string();
+                if name.is_empty() {
+                    if let Overlay::SavePreset { error, .. } = &mut self.overlay {
+                        *error = Some("Enter a preset name.".to_string());
+                    }
+                    return;
+                }
+                if name.chars().any(char::is_control) {
+                    if let Overlay::SavePreset { error, .. } = &mut self.overlay {
+                        *error =
+                            Some("Preset names cannot contain control characters.".to_string());
+                    }
+                    return;
+                }
+                match self.save_preset(&name) {
+                    Ok(()) => {
+                        self.overlay = Overlay::None;
+                        self.set_status(format!("Saved preset {name}."), StatusKind::Good);
+                    }
+                    Err(error) => {
+                        if let Overlay::SavePreset { error: slot, .. } = &mut self.overlay {
+                            *slot = Some(error);
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if let Overlay::SavePreset { input, .. } = &mut self.overlay {
+                    input.pop();
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Overlay::SavePreset { input, .. } = &mut self.overlay {
+                    input.clear();
+                }
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                if let Overlay::SavePreset { input, .. } = &mut self.overlay {
+                    input.push(character);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn handle_output_editor(&mut self, key: KeyEvent) {
@@ -1054,7 +1237,8 @@ impl App {
             | Setting::Container
             | Setting::Audio
             | Setting::ImageFormat
-            | Setting::ImageMaxEdge => self.open_value_picker(setting),
+            | Setting::ImageMaxEdge
+            | Setting::Preset => self.open_value_picker(setting),
             Setting::EncoderOptions => self.open_encoder_options(),
             Setting::ImageQuality => self.set_status(
                 "Change image quality with ←/→ (or PgUp/PgDn for ±5).",
@@ -1067,6 +1251,13 @@ impl App {
     }
 
     fn open_value_picker(&mut self, setting: Setting) {
+        if setting == Setting::Preset {
+            self.reload_presets();
+            if let Some(error) = &self.preset_store_error {
+                self.set_status(format!("Preset file error: {error}"), StatusKind::Error);
+                return;
+            }
+        }
         if setting == Setting::PipelineDevice && !self.video.is_hardware(&self.capabilities) {
             self.set_status(
                 "Software encoders have no hardware pipeline device.",
@@ -1218,9 +1409,41 @@ impl App {
         lines.join("\n")
     }
 
+    fn preset_picker_options(&self) -> Vec<PickerOption> {
+        let mut options = vec![PickerOption {
+            label: "Save current settings…".to_string(),
+            note: Some("Create a named preset".to_string()),
+            detail:
+                "Save all current encoding settings under a name. Existing names are overwritten."
+                    .to_string(),
+            value: SAVE_PRESET_VALUE.to_string(),
+            enabled: true,
+            section: Some("Actions".to_string()),
+        }];
+
+        for (index, (name, preset)) in self.presets.iter().enumerate() {
+            let error = self.validate_preset(preset).err();
+            let summary = self.preset_summary(preset);
+            options.push(PickerOption {
+                label: name.clone(),
+                note: Some(if error.is_some() {
+                    "unavailable on this machine".to_string()
+                } else {
+                    summary
+                }),
+                detail: self.preset_detail(preset),
+                value: name.clone(),
+                enabled: error.is_none(),
+                section: (index == 0).then_some("Saved presets".to_string()),
+            });
+        }
+        options
+    }
+
     fn picker_data(&self, setting: Setting) -> Result<(&'static str, Vec<PickerOption>), String> {
         let mut options = Vec::new();
         match setting {
+            Setting::Preset => Ok(("Preset", self.preset_picker_options())),
             Setting::VideoCodec => Ok(("Video codec", self.codec_picker_options())),
             Setting::VideoEncoder => {
                 if self.video.codec.is_empty() {
@@ -1414,6 +1637,10 @@ impl App {
 
     fn current_picker_value(&self, setting: Setting) -> String {
         match setting {
+            Setting::Preset => self
+                .active_preset
+                .clone()
+                .unwrap_or_else(|| SAVE_PRESET_VALUE.to_string()),
             Setting::VideoCodec => self.video.codec.clone(),
             Setting::VideoEncoder => self.video.encoder.clone(),
             Setting::PipelineDevice => self
@@ -1456,6 +1683,21 @@ impl App {
 
     fn apply_option_value(&mut self, setting: Setting, value: &str) {
         match setting {
+            Setting::Preset => {
+                if value == SAVE_PRESET_VALUE {
+                    self.open_save_preset_editor();
+                } else {
+                    match self.load_preset(value) {
+                        Ok(()) => {
+                            self.set_status(format!("Loaded preset {value}."), StatusKind::Info)
+                        }
+                        Err(error) => self.set_status(
+                            format!("Cannot load preset {value}: {error}"),
+                            StatusKind::Error,
+                        ),
+                    }
+                }
+            }
             Setting::VideoCodec => self.set_video_codec(value),
             Setting::VideoEncoder => self.set_video_encoder(value),
             Setting::PipelineDevice => self.set_video_device(value),
@@ -1691,6 +1933,14 @@ impl App {
 
     pub fn setting_value(&self, setting: Setting) -> String {
         match setting {
+            Setting::Preset => match &self.active_preset {
+                None => "none".to_string(),
+                Some(name) => match self.presets.get(name) {
+                    Some(saved) if *saved == self.options() => name.clone(),
+                    Some(_) => format!("{name} (modified)"),
+                    None => format!("{name} (missing)"),
+                },
+            },
             Setting::VideoCodec => codec_label(&self.video.codec),
             Setting::VideoEncoder => self.video.encoder.clone(),
             Setting::PipelineDevice => self.video.describe_device(),
@@ -1750,6 +2000,20 @@ impl App {
 
     pub fn setting_detail(&self, setting: Setting) -> String {
         match setting {
+            Setting::Preset => match &self.active_preset {
+                None => "No preset loaded. Presets store every encoding setting; open this row to save or load one. Loading is validated against this FFmpeg build and machine."
+                    .to_string(),
+                Some(name) => {
+                    let state = match self.presets.get(name) {
+                        Some(saved) if *saved == self.options() => "current settings match",
+                        Some(_) => "current settings have changed",
+                        None => "the saved preset is missing",
+                    };
+                    format!(
+                        "Preset {name}: {state}. Presets store every encoding setting and are validated when loaded."
+                    )
+                }
+            },
             Setting::VideoCodec => {
                 let guidance = codec_guidance::for_codec(&self.video.codec);
                 let info = self.capabilities.codec_info(&self.video.codec);
@@ -2231,13 +2495,21 @@ impl App {
 }
 
 fn default_defaults_path() -> Option<PathBuf> {
+    config_file_path("defaults.json")
+}
+
+fn default_presets_path() -> Option<PathBuf> {
+    config_file_path("presets.json")
+}
+
+fn config_file_path(file: &str) -> Option<PathBuf> {
     if let Some(directory) = env::var_os("MEDIAMILL_CONFIG_DIR") {
-        return Some(PathBuf::from(directory).join("defaults.json"));
+        return Some(PathBuf::from(directory).join(file));
     }
     if let Some(directory) = env::var_os("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(directory).join("mediamill/defaults.json"));
+        return Some(PathBuf::from(directory).join("mediamill").join(file));
     }
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mediamill/defaults.json"))
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mediamill").join(file))
 }
 
 fn valid_saved_choice(
@@ -2457,7 +2729,7 @@ pub fn format_duration(duration: Duration) -> String {
 mod tests {
     use super::*;
     use crate::capabilities::{Backend, Capabilities};
-    use crate::config::ImageFormatKind;
+    use crate::config::{AudioMode, ImageFormatKind};
     use tempfile::tempdir;
 
     fn test_app() -> (tempfile::TempDir, App) {
@@ -2584,7 +2856,10 @@ mod tests {
     #[test]
     fn opening_a_picker_marks_the_current_value() {
         let (_temp, mut app) = test_app();
-        app.setting_cursor = 0;
+        app.setting_cursor = SETTINGS
+            .iter()
+            .position(|setting| *setting == Setting::VideoCodec)
+            .unwrap();
         app.activate_setting();
         let Overlay::Picker(picker) = &app.overlay else {
             panic!("codec picker did not open");
@@ -2677,6 +2952,99 @@ mod tests {
         );
         restored.apply_option_value(Setting::VideoCodec, "h264");
         assert_eq!(restored.video.encoder, "h264_nvenc");
+    }
+
+    #[test]
+    fn saves_and_loads_complete_presets() {
+        let (temp, mut app) = test_app();
+        app.presets_path = Some(temp.path().join("presets.json"));
+        app.apply_option_value(Setting::VideoEncoder, "av1_nvenc");
+        app.apply_option_value(Setting::Container, "matroska");
+        app.video.max_edge = Some(1080);
+        app.image.format = ImageFormatKind::Webp;
+        app.image.quality = ImageFormatKind::Webp.info().default_quality;
+        app.output_dir = "archive".to_string();
+        app.overwrite = true;
+        app.strip_metadata = true;
+        let snapshot = app.options();
+
+        app.save_preset("My preset").unwrap();
+        assert_eq!(app.active_preset.as_deref(), Some("My preset"));
+        assert_eq!(app.setting_value(Setting::Preset), "My preset");
+        let store = crate::presets::load(&temp.path().join("presets.json")).unwrap();
+        assert_eq!(store.presets.get("My preset"), Some(&snapshot));
+
+        app.video.max_edge = None;
+        app.image.format = ImageFormatKind::Png;
+        app.output_dir = "other".to_string();
+        app.overwrite = false;
+        assert_eq!(app.setting_value(Setting::Preset), "My preset (modified)");
+
+        app.load_preset("My preset").unwrap();
+        assert_eq!(app.options(), snapshot);
+        assert_eq!(app.setting_value(Setting::Preset), "My preset");
+
+        let (_, options) = app.picker_data(Setting::Preset).unwrap();
+        assert_eq!(options[0].value, SAVE_PRESET_VALUE);
+        assert_eq!(options[0].label, "Save current settings…");
+        assert_eq!(options[1].label, "My preset");
+        assert_eq!(options[1].section.as_deref(), Some("Saved presets"));
+    }
+
+    #[test]
+    fn invalid_saved_presets_are_disabled_and_rejected() {
+        let (_temp, mut app) = test_app();
+        let mut bad = app.options();
+        bad.video.container = "webm".to_string();
+        bad.video.container_extension = "webm".to_string();
+        bad.video.audio = AudioMode::Aac256;
+        app.presets.insert("Bad preset".to_string(), bad);
+        let before = app.options();
+
+        let (_, options) = app.picker_data(Setting::Preset).unwrap();
+        let bad_option = options
+            .iter()
+            .find(|option| option.value == "Bad preset")
+            .unwrap();
+        assert!(!bad_option.enabled);
+        assert!(
+            bad_option
+                .detail
+                .contains("Cannot load: audio mode AAC 256k"),
+            "{}",
+            bad_option.detail
+        );
+        assert!(app.load_preset("Bad preset").is_err());
+        assert_eq!(app.options(), before);
+        assert_eq!(app.active_preset, None);
+    }
+
+    #[test]
+    fn save_preset_dialog_saves_from_the_keyboard() {
+        let (temp, mut app) = test_app();
+        app.presets_path = Some(temp.path().join("presets.json"));
+        app.apply_option_value(Setting::Preset, SAVE_PRESET_VALUE);
+        assert!(matches!(app.overlay, Overlay::SavePreset { .. }));
+
+        app.overlay = Overlay::SavePreset {
+            input: "   ".to_string(),
+            error: None,
+        };
+        app.handle_save_preset_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            &app.overlay,
+            Overlay::SavePreset { error: Some(_), .. }
+        ));
+        assert!(!temp.path().join("presets.json").exists());
+
+        app.overlay = Overlay::SavePreset {
+            input: "Archive".to_string(),
+            error: None,
+        };
+        app.handle_save_preset_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.active_preset.as_deref(), Some("Archive"));
+        assert!(temp.path().join("presets.json").exists());
     }
 
     #[test]

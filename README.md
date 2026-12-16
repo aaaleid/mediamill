@@ -74,6 +74,7 @@ retry with a different encoder or with the CPU.
 - Honours [`NO_COLOR`](https://no-color.org/) through the terminal backend. The UI
   remains usable without colour: list cursors are also marked with a `›` gutter.
 - Remembers the chosen encoder and device for each codec.
+- Saves and loads user-created presets containing every current encoding setting.
 
 ## Requirements
 
@@ -177,6 +178,7 @@ Relative output folders are resolved separately for each source file.
 
 | Setting | Notes |
 | --- | --- |
+| Preset | Load a saved preset or save the current settings under a name |
 | Video codec | Every codec that has at least one encoder in the installed FFmpeg, grouped into common and other codecs |
 | Video encoder | Every matching encoder, with its backend |
 | Pipeline device | The devices discovered for the selected hardware backend |
@@ -276,7 +278,40 @@ ${MEDIAMILL_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mediamill}/defaults.js
 
 `MEDIAMILL_CONFIG_DIR` overrides the directory. The file contains only the per-codec
 encoder and device choices. Other settings and encoder options remain in memory for
-the current run.
+the current run unless saved as a preset.
+
+#### Presets
+
+The **Preset** row at the top of the Encoding pane opens a picker containing:
+
+- **Save current settings…** to create or overwrite a named preset
+- every saved preset, sorted by name
+
+A preset stores every current encoding setting: codec, encoder, pipeline device,
+decode/scale stages, max edge, pixel format, encoder AVOptions, container, audio,
+image settings, output folder, overwrite, and metadata stripping. It does not store
+selected files, queued files, or results. There are no built-in presets.
+
+Saving asks for a name. An existing name is overwritten. The current configuration
+must pass the same validation used to start encoding. The Preset row shows the
+loaded preset name, or `name (modified)` when any setting differs from the saved
+snapshot.
+
+Loading validates the stored encoder, device, container, audio combination, and
+hardware stages against the current FFmpeg build and machine. An invalid preset is
+still listed, but disabled with the reason in the detail pane, and cannot be
+applied. Loading never falls back to a different encoder or device. Per-codec
+encoder/device defaults remain a separate store and are not rewritten by loading a
+preset.
+
+Presets are stored in:
+
+```console
+${MEDIAMILL_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mediamill}/presets.json
+```
+
+A malformed preset file is reported when the Preset picker is opened or a preset is
+saved; MediaMill will not overwrite an unreadable file.
 
 ## Pipeline support
 
@@ -350,13 +385,15 @@ matter, not just the picture.
 Each release adds versioned captures from the release binary. The screenshots use
 synthetic demo media only and contain no personal paths or files.
 
-![MediaMill 0.3.0 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.3.0/docs/screenshots/v0.3.0-codec-picker.png)
+![MediaMill 0.4.0 main interface](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-main.png)
 
-![MediaMill 0.3.0 main interface](https://raw.githubusercontent.com/aaaleid/mediamill/v0.3.0/docs/screenshots/v0.3.0-main.png)
+![MediaMill 0.4.0 preset picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-preset-picker.png)
 
-![MediaMill 0.3.0 rate-control guidance](https://raw.githubusercontent.com/aaaleid/mediamill/v0.3.0/docs/screenshots/v0.3.0-encoder-options.png)
+![MediaMill 0.4.0 save preset dialog](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-save-preset.png)
 
-The previous 0.2.0 captures remain archived under `docs/screenshots/`.
+![MediaMill 0.4.0 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-codec-picker.png)
+
+The previous 0.3.0 and 0.2.0 captures remain archived under `docs/screenshots/`.
 
 ## Development
 

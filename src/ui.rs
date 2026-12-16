@@ -1,5 +1,6 @@
 use crate::app::{
-    App, Focus, Overlay, SETTINGS, Screen, StatusKind, SummaryItem, SummaryStatus, format_duration,
+    App, Focus, Overlay, SETTINGS, Screen, Setting, StatusKind, SummaryItem, SummaryStatus,
+    format_duration,
 };
 use crate::codec_guidance;
 use crate::media::format_bytes;
@@ -80,6 +81,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_picker(frame, app);
     } else if let Overlay::EncoderOptions { .. } = &app.overlay {
         draw_encoder_options(frame, app);
+    } else if let Overlay::SavePreset { .. } = &app.overlay {
+        draw_save_preset(frame, app);
     } else if let Overlay::EditOption { .. } = &app.overlay {
         draw_option_editor(frame, app);
     }
@@ -159,6 +162,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         "↑↓ move  ·  Enter edit  ·  Esc back"
     } else if let Overlay::EditOption { .. } = &app.overlay {
         "Enter save  ·  empty removes  ·  Esc cancel"
+    } else if let Overlay::SavePreset { .. } = &app.overlay {
+        "Enter save  ·  existing names are overwritten  ·  Esc cancel"
     } else if app.overlay == Overlay::Help {
         "? / Esc close help"
     } else if app.overlay == Overlay::EditOutput {
@@ -343,10 +348,13 @@ fn build_setting_items(app: &App, width: u16) -> Vec<ListItem<'static>> {
         .iter()
         .enumerate()
         .map(|(index, setting)| {
-            let label_color = match index {
-                0..=9 => BLUE,
-                10..=12 => PURPLE,
-                _ => MUTED,
+            let label_color = match *setting {
+                Setting::Preset
+                | Setting::OutputFolder
+                | Setting::Overwrite
+                | Setting::StripMetadata => MUTED,
+                Setting::ImageFormat | Setting::ImageQuality | Setting::ImageMaxEdge => PURPLE,
+                _ => BLUE,
             };
             let value = app.setting_value(*setting);
             let label_padded =
@@ -887,7 +895,7 @@ fn draw_help(frame: &mut Frame, app: &App) {
             "image quality ±5",
         ),
         Line::from(Span::styled(
-            "  Encoder options: Enter edits; empty restores the default.",
+            "  Presets save/load; encoder options edit FFmpeg values.",
             Style::new().fg(MUTED),
         )),
         Line::from(Span::styled(
@@ -1324,6 +1332,55 @@ fn draw_option_editor(frame: &mut Frame, app: &App) {
     );
 }
 
+fn draw_save_preset(frame: &mut Frame, app: &App) {
+    let (input, error) = match &app.overlay {
+        Overlay::SavePreset { input, error } => (input.clone(), error.clone()),
+        _ => return,
+    };
+    let area = centered_rect(frame.area(), 72, 9);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(Span::styled(
+            " Save preset ",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let available = inner.width.saturating_sub(4) as usize;
+    let shown = truncate_left(&input, available);
+    let input_line = Line::from(vec![
+        Span::styled("> ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(shown, Style::new().fg(TEXT)),
+        Span::styled("▌", Style::new().fg(ACCENT)),
+    ]);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Save all current encoding settings under a name.",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(""),
+        input_line,
+        Line::from(Span::styled(
+            error.unwrap_or_default(),
+            Style::new().fg(ERROR),
+        )),
+        Line::from(Span::styled(
+            "Existing presets with the same name are overwritten.",
+            Style::new().fg(FAINT),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::new().bg(PANEL).fg(TEXT))
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width.saturating_sub(2));
     let height = height.min(area.height.saturating_sub(2));
@@ -1585,8 +1642,71 @@ mod tests {
     }
 
     #[test]
+    fn preset_picker_and_save_dialog_render() {
+        let (_temp, mut app) = test_app();
+        app.overlay = Overlay::Picker(PickerState {
+            title: "Preset".to_string(),
+            setting: Setting::Preset,
+            options: vec![
+                PickerOption {
+                    label: "Save current settings…".to_string(),
+                    note: Some("Create a named preset".to_string()),
+                    detail: "Save all current encoding settings under a name.".to_string(),
+                    value: "save".to_string(),
+                    enabled: true,
+                    section: Some("Actions".to_string()),
+                },
+                PickerOption {
+                    label: "Archive".to_string(),
+                    note: Some("AV1 · libsvtav1 · matroska · WebP".to_string()),
+                    detail: "AV1 · libsvtav1 · matroska · WebP\nOutput folder: archive".to_string(),
+                    value: "Archive".to_string(),
+                    enabled: true,
+                    section: Some("Saved presets".to_string()),
+                },
+            ],
+            cursor: 1,
+        });
+        let picker = render(&mut app, 120, 40);
+        assert!(picker.contains("Actions"), "{picker}");
+        assert!(picker.contains("Saved presets"), "{picker}");
+        assert!(picker.contains("Save current settings"), "{picker}");
+        assert!(picker.contains("Archive"), "{picker}");
+        app.overlay = Overlay::None;
+
+        app.overlay = Overlay::SavePreset {
+            input: "Archive".to_string(),
+            error: Some("Enter a preset name.".to_string()),
+        };
+        let dialog = render(&mut app, 120, 40);
+        assert!(dialog.contains("Save preset"), "{dialog}");
+        assert!(dialog.contains("Archive"), "{dialog}");
+        assert!(
+            dialog.contains("Existing presets with the same name"),
+            "{dialog}"
+        );
+        assert!(dialog.contains("Enter a preset name."), "{dialog}");
+    }
+
+    #[test]
+    fn preset_row_and_detail_render() {
+        let (_temp, mut app) = test_app();
+        app.setting_cursor = SETTINGS
+            .iter()
+            .position(|setting| *setting == Setting::Preset)
+            .unwrap();
+        let screen = render(&mut app, 120, 40);
+        assert!(screen.contains("Preset"), "{screen}");
+        assert!(screen.contains("No preset loaded"), "{screen}");
+    }
+
+    #[test]
     fn selected_codec_detail_shows_guidance_and_ffmpeg_description() {
         let (_temp, mut app) = test_app();
+        app.setting_cursor = SETTINGS
+            .iter()
+            .position(|setting| *setting == Setting::VideoCodec)
+            .unwrap();
         let screen = render(&mut app, 160, 50);
         assert!(screen.contains("Best for (guidance):"), "{screen}");
         assert!(

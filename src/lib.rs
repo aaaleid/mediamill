@@ -5,5 +5,6 @@ pub mod config;
 pub mod engine;
 pub mod media;
 pub mod plan;
+pub mod presets;
 pub mod tools;
 pub mod ui;
