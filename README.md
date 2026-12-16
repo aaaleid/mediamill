@@ -406,20 +406,18 @@ matter, not just the picture.
 ## Screenshots
 
 Each release adds versioned captures from the release binary. The screenshots use
-synthetic demo media only and contain no personal paths or files.
+synthetic demo media only and contain no personal paths or files. They are attached
+to the GitHub Release for that version rather than committed to Git, so the
+repository does not grow with every release.
 
-![MediaMill 0.5.1 main interface after recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.1/docs/screenshots/v0.5.1-main.png)
+![MediaMill 0.5.2 main interface after recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.5.2/v0.5.2-main.png)
 
-![MediaMill 0.5.1 help showing recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.1/docs/screenshots/v0.5.1-help.png)
+![MediaMill 0.5.2 help showing recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.5.2/v0.5.2-help.png)
 
-![MediaMill 0.5.1 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.1/docs/screenshots/v0.5.1-codec-picker.png)
+![MediaMill 0.5.2 codec picker](https://github.com/aaaleid/mediamill/releases/download/v0.5.2/v0.5.2-codec-picker.png)
 
-The previous 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived under
-`docs/screenshots/`.
-
-The screenshot files stay in the repository and are excluded from the published
-crate. The links above use tag-pinned raw GitHub URLs, so the README still renders
-the correct images on crates.io.
+The previous 0.5.1, 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived as
+GitHub Release assets.
 
 ## Development
 
@@ -444,11 +442,10 @@ fully local and makes no network requests.
 
 Release checklist for screenshots: build the release binary from the release commit,
 capture the main screen, the codec picker, and any changed control panel (such as the
-encoder options) using synthetic demo media, save the images as
-`docs/screenshots/vX.Y.Z-main.png`, `vX.Y.Z-codec-picker.png`, and any additional
-`vX.Y.Z-*.png`, update the links above, and include the same images in the release
-notes. Link the images by their release-tag raw URLs so each crate version renders
-its own screenshots. Keep old versions.
+encoder options) using synthetic demo media, upload the images as assets to the
+GitHub Release for `vX.Y.Z` using names such as `vX.Y.Z-main.png`, and update the links
+above to their release-asset URLs. Do not commit screenshot files. Keep old release
+assets.
 
 ## License
 
