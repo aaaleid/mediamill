@@ -57,6 +57,7 @@ retry with a different encoder or with the CPU.
 ## Features
 
 - Browse folders, move between directories, and select files across folders.
+- Select a folder tree recursively, including mixed videos and images.
 - Compress and convert both videos and images in one batch.
 - Select from every video encoder FFmpeg reports, grouped by codec and backend.
 - See FFmpeg codec descriptions, properties, and backend availability, with a small
@@ -149,6 +150,7 @@ ranking. Encoder/device choices you make are remembered per codec.
 | Files | `Enter` | Open a folder / toggle the selected file |
 | Files | `Space` | Toggle the selected file |
 | Files | `a` / `u` | Select all media here / clear the whole selection |
+| Files | `A` / `U` | Select a folder tree / remove selected files under that tree |
 | Files | `←` or `Backspace` / `→` | Parent folder / enter a folder |
 | Files | `.` | Show or hide dotfiles |
 | Files | `PgUp` / `PgDn`, `Home` / `End` | Move by ten / jump to an end |
@@ -173,6 +175,27 @@ ranking. Encoder/device choices you make are remembered per codec.
 
 Selection persists while browsing, so files can be gathered from several folders.
 Relative output folders are resolved separately for each source file.
+
+### Recursive folder selection
+
+Press `A` in the Files pane to scan a folder tree:
+
+- On a highlighted folder, it selects all media in that folder and its descendants.
+- On a file or `..`, it selects the current folder and its descendants.
+
+The scan adds to the current selection; it does not replace it. Press `U` with the
+same target to remove selected files under that tree. `u` still clears everything.
+
+The scan runs in the background with progress in a modal panel. `Esc` cancels without
+changing the selection; results are applied only after the scan completes. Hidden
+files and folders follow the current hidden-file mode. Symlinked files and folders
+are not followed during the recursive scan. The active output folders are skipped
+so previously generated media is not selected again. Unreadable folders are counted
+and reported. Unsupported files, including non-media files, are ignored.
+
+Recursive selection only changes which files are selected. Relative output folders
+remain relative to each source, absolute output folders keep their current flat
+mapping, and the existing collision checks still apply.
 
 ### Settings
 
@@ -385,15 +408,14 @@ matter, not just the picture.
 Each release adds versioned captures from the release binary. The screenshots use
 synthetic demo media only and contain no personal paths or files.
 
-![MediaMill 0.4.0 main interface](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-main.png)
+![MediaMill 0.5.0 main interface after recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.0/docs/screenshots/v0.5.0-main.png)
 
-![MediaMill 0.4.0 preset picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-preset-picker.png)
+![MediaMill 0.5.0 help showing recursive selection](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.0/docs/screenshots/v0.5.0-help.png)
 
-![MediaMill 0.4.0 save preset dialog](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-save-preset.png)
+![MediaMill 0.5.0 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.5.0/docs/screenshots/v0.5.0-codec-picker.png)
 
-![MediaMill 0.4.0 codec picker](https://raw.githubusercontent.com/aaaleid/mediamill/v0.4.0/docs/screenshots/v0.4.0-codec-picker.png)
-
-The previous 0.3.0 and 0.2.0 captures remain archived under `docs/screenshots/`.
+The previous 0.4.0, 0.3.0, and 0.2.0 captures remain archived under
+`docs/screenshots/`.
 
 ## Development
 

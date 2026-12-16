@@ -75,9 +75,10 @@ fn main() -> Result<()> {
 fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     loop {
         app.drain_engine();
+        app.drain_scan();
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        let timeout = if app.screen == Screen::Running {
+        let timeout = if app.screen == Screen::Running || app.scan_active() {
             Duration::from_millis(80)
         } else {
             Duration::from_millis(250)

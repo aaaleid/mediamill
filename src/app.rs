@@ -10,6 +10,7 @@ use crate::engine::{CANCELLED_MESSAGE, Engine, EngineEvent, JobOutcome};
 use crate::media::{MediaKind, format_bytes, media_kind};
 use crate::plan::{Job, Skipped, plan_jobs};
 use crate::presets;
+use crate::scan::{self, ScanMessage, ScanOutcome};
 use crate::tools::Tools;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -17,7 +18,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const SAVE_PRESET_VALUE: &str = "\u{0}save";
@@ -148,6 +151,12 @@ pub enum Overlay {
         input: String,
         error: Option<String>,
     },
+    Scanning {
+        root: PathBuf,
+        directories: usize,
+        media: usize,
+        warnings: usize,
+    },
     EditOption {
         cursor: usize,
         name: String,
@@ -229,6 +238,12 @@ pub struct App {
     pub summary_cursor: usize,
     engine: Option<Engine>,
     batch_finished: bool,
+    scan: Option<ActiveScan>,
+}
+
+struct ActiveScan {
+    receiver: Receiver<ScanMessage>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl App {
@@ -337,6 +352,7 @@ impl App {
             summary_cursor: 0,
             engine: None,
             batch_finished: false,
+            scan: None,
         };
 
         if let Some(file) = preselected {
@@ -616,6 +632,13 @@ impl App {
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
             self.interrupt();
+            return;
+        }
+
+        if matches!(&self.overlay, Overlay::Scanning { .. }) {
+            if matches!(key.code, KeyCode::Esc) {
+                self.cancel_active_scan();
+            }
             return;
         }
 
@@ -1027,10 +1050,12 @@ impl App {
             KeyCode::Enter => self.activate_current(),
             KeyCode::Char(' ') => self.toggle_current(),
             KeyCode::Char('a') => self.select_all_current(),
+            KeyCode::Char('A') => self.start_recursive_selection(),
             KeyCode::Char('u') => {
                 self.selected.clear();
                 self.set_status("Selection cleared.", StatusKind::Info);
             }
+            KeyCode::Char('U') => self.clear_recursive_selection(),
             KeyCode::Char('.') => self.toggle_hidden(),
             _ => {}
         }
@@ -1050,7 +1075,9 @@ impl App {
     }
 
     fn interrupt(&mut self) {
-        if self.screen == Screen::Running && self.engine.is_some() {
+        if self.scan.is_some() {
+            self.cancel_active_scan();
+        } else if self.screen == Screen::Running && self.engine.is_some() {
             self.request_cancel();
         } else {
             self.should_quit = true;
@@ -1144,6 +1171,73 @@ impl App {
                 StatusKind::Info,
             );
         }
+    }
+
+    fn recursive_selection_root(&self) -> PathBuf {
+        match self.entries.get(self.cursor) {
+            Some(entry) if entry.name != ".." && entry.is_dir => entry.path.clone(),
+            _ => self.cwd.clone(),
+        }
+    }
+
+    fn start_recursive_selection(&mut self) {
+        if self.scan.is_some() {
+            return;
+        }
+        let root = self.recursive_selection_root();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let receiver = scan::spawn_scan(
+            root.clone(),
+            self.show_hidden,
+            self.output_dir.clone(),
+            Arc::clone(&cancel),
+        );
+        self.scan = Some(ActiveScan { receiver, cancel });
+        self.overlay = Overlay::Scanning {
+            root: root.clone(),
+            directories: 0,
+            media: 0,
+            warnings: 0,
+        };
+        self.set_status(
+            format!("Scanning {} recursively...", root.display()),
+            StatusKind::Info,
+        );
+    }
+
+    fn clear_recursive_selection(&mut self) {
+        let root = self.recursive_selection_root();
+        let before = self.selected.len();
+        self.selected.retain(|path| !path.starts_with(&root));
+        let removed = before.saturating_sub(self.selected.len());
+        if removed == 0 {
+            self.set_status(
+                format!("No selected files under {}.", root.display()),
+                StatusKind::Info,
+            );
+        } else {
+            self.set_status(
+                format!(
+                    "Removed {removed} selected file(s) under {}; {} total.",
+                    root.display(),
+                    self.selected.len()
+                ),
+                StatusKind::Info,
+            );
+        }
+    }
+
+    fn cancel_active_scan(&mut self) {
+        let Some(scan) = self.scan.take() else {
+            return;
+        };
+        scan.cancel.store(true, Ordering::Relaxed);
+        self.overlay = Overlay::None;
+        self.set_status("Scan cancelled; selection unchanged.", StatusKind::Info);
+    }
+
+    pub fn scan_active(&self) -> bool {
+        self.scan.is_some()
     }
 
     fn toggle_hidden(&mut self) {
@@ -2213,6 +2307,124 @@ impl App {
         self.engine = Some(Engine::start(self.jobs.clone()));
     }
 
+    pub fn drain_scan(&mut self) {
+        if self.scan.is_none() {
+            return;
+        }
+
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(scan) = &self.scan {
+            loop {
+                match scan.receiver.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for message in messages {
+            self.apply_scan_message(message);
+        }
+
+        if disconnected && self.scan.is_some() {
+            self.scan = None;
+            let root = match &self.overlay {
+                Overlay::Scanning { root, .. } => Some(root.clone()),
+                _ => None,
+            };
+            self.overlay = Overlay::None;
+            self.set_status(
+                match root {
+                    Some(root) => {
+                        format!("Scan worker stopped unexpectedly for {}.", root.display())
+                    }
+                    None => "Scan worker stopped unexpectedly.".to_string(),
+                },
+                StatusKind::Error,
+            );
+        }
+    }
+
+    fn apply_scan_message(&mut self, message: ScanMessage) {
+        match message {
+            ScanMessage::Progress(progress) => {
+                if let Overlay::Scanning {
+                    directories,
+                    media,
+                    warnings,
+                    ..
+                } = &mut self.overlay
+                {
+                    *directories = progress.directories;
+                    *media = progress.media;
+                    *warnings = progress.warnings;
+                }
+            }
+            ScanMessage::Finished(result) => {
+                let root = match &self.overlay {
+                    Overlay::Scanning { root, .. } => root.clone(),
+                    _ => PathBuf::new(),
+                };
+                self.scan = None;
+                self.overlay = Overlay::None;
+                match result {
+                    Ok(outcome) => self.apply_scan_outcome(root, outcome),
+                    Err(error) => self.set_status(
+                        format!("Could not scan {}: {error}", root.display()),
+                        StatusKind::Error,
+                    ),
+                }
+            }
+        }
+    }
+
+    fn apply_scan_outcome(&mut self, root: PathBuf, outcome: ScanOutcome) {
+        let before = self.selected.len();
+        for path in outcome.media {
+            self.selected.insert(path);
+        }
+        let added = self.selected.len().saturating_sub(before);
+        let mut message = if added == 0 {
+            format!(
+                "No new media files found under {}; {} total selected.",
+                root.display(),
+                self.selected.len()
+            )
+        } else {
+            format!(
+                "Selected {added} new media file(s) under {}; {} total.",
+                root.display(),
+                self.selected.len()
+            )
+        };
+        if outcome.warnings > 0 {
+            message.push_str(&format!(" {} warning(s).", outcome.warnings));
+        }
+        if outcome.output_dirs_skipped > 0 {
+            message.push_str(&format!(
+                " Skipped {} active output folder(s).",
+                outcome.output_dirs_skipped
+            ));
+        }
+        if outcome.symlinks_skipped > 0 {
+            message.push_str(&format!(
+                " Skipped {} symlink(s).",
+                outcome.symlinks_skipped
+            ));
+        }
+        let kind = if outcome.warnings > 0 {
+            StatusKind::Warn
+        } else {
+            StatusKind::Info
+        };
+        self.set_status(message, kind);
+    }
+
     pub fn drain_engine(&mut self) {
         if self.engine.is_none() {
             return;
@@ -2746,6 +2958,197 @@ mod tests {
         )
         .unwrap();
         (temp, app)
+    }
+
+    fn wait_for_scan(app: &mut App) {
+        for _ in 0..600 {
+            app.drain_scan();
+            if !app.scan_active() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("recursive scan did not finish");
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_event(Event::Key(KeyEvent::new(code, modifiers)));
+    }
+
+    #[test]
+    fn recursive_tree_selects_mixed_media_from_the_current_folder() {
+        let (temp, mut app) = test_app();
+        fs::create_dir_all(temp.path().join("nested")).unwrap();
+        fs::create_dir_all(temp.path().join("out")).unwrap();
+        fs::create_dir_all(temp.path().join("nested").join("out")).unwrap();
+        fs::write(temp.path().join("nested").join("movie.mov"), b"video").unwrap();
+        fs::write(temp.path().join("nested").join("photo.webp"), b"image").unwrap();
+        fs::write(temp.path().join("out").join("old.mp4"), b"old").unwrap();
+        fs::write(
+            temp.path().join("nested").join("out").join("old.png"),
+            b"old",
+        )
+        .unwrap();
+        app.selected.insert(temp.path().join("clip.mp4"));
+        app.cursor = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "..")
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        assert!(app.scan_active());
+        assert!(matches!(app.overlay, Overlay::Scanning { .. }));
+        wait_for_scan(&mut app);
+
+        assert!(!app.scan_active());
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.selected.contains(&temp.path().join("clip.mp4")));
+        assert!(app.selected.contains(&temp.path().join("photo.png")));
+        assert!(
+            app.selected
+                .contains(&temp.path().join("nested").join("movie.mov"))
+        );
+        assert!(
+            app.selected
+                .contains(&temp.path().join("nested").join("photo.webp"))
+        );
+        assert!(
+            !app.selected
+                .contains(&temp.path().join("out").join("old.mp4"))
+        );
+        assert!(
+            !app.selected
+                .contains(&temp.path().join("nested").join("out").join("old.png"))
+        );
+        assert_eq!(app.selected.len(), 4);
+        assert!(
+            app.status.contains("Selected 3 new media"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn recursive_tree_can_target_a_highlighted_folder() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("album").join("nested")).unwrap();
+        fs::write(temp.path().join("outside.mp4"), b"video").unwrap();
+        fs::write(temp.path().join("album").join("clip.mp4"), b"video").unwrap();
+        fs::write(
+            temp.path().join("album").join("nested").join("photo.jpg"),
+            b"image",
+        )
+        .unwrap();
+        let mut app = App::new_with_capabilities(
+            temp.path().to_path_buf(),
+            None,
+            "out".to_string(),
+            false,
+            false,
+            Capabilities::fixture(),
+        )
+        .unwrap();
+        app.cursor = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "album")
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        wait_for_scan(&mut app);
+
+        assert!(
+            app.selected
+                .contains(&temp.path().join("album").join("clip.mp4"))
+        );
+        assert!(
+            app.selected
+                .contains(&temp.path().join("album").join("nested").join("photo.jpg"))
+        );
+        assert!(!app.selected.contains(&temp.path().join("outside.mp4")));
+        assert_eq!(app.selected.len(), 2);
+    }
+
+    #[test]
+    fn recursive_tree_from_a_file_row_targets_the_current_folder() {
+        let (temp, mut app) = test_app();
+        app.cursor = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "clip.mp4")
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        wait_for_scan(&mut app);
+
+        assert!(app.selected.contains(&temp.path().join("clip.mp4")));
+        assert!(app.selected.contains(&temp.path().join("photo.png")));
+        assert_eq!(app.selected.len(), 2);
+    }
+
+    #[test]
+    fn recursive_tree_selection_can_be_cleared_under_its_root() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("album")).unwrap();
+        fs::create_dir_all(temp.path().join("other")).unwrap();
+        fs::write(temp.path().join("album").join("clip.mp4"), b"video").unwrap();
+        fs::write(temp.path().join("other").join("photo.jpg"), b"image").unwrap();
+        let mut app = App::new_with_capabilities(
+            temp.path().to_path_buf(),
+            None,
+            "out".to_string(),
+            false,
+            false,
+            Capabilities::fixture(),
+        )
+        .unwrap();
+        app.selected
+            .insert(temp.path().join("album").join("clip.mp4"));
+        app.selected
+            .insert(temp.path().join("other").join("photo.jpg"));
+        app.cursor = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "album")
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('U'), KeyModifiers::SHIFT);
+
+        assert!(!app.scan_active());
+        assert!(
+            !app.selected
+                .contains(&temp.path().join("album").join("clip.mp4"))
+        );
+        assert!(
+            app.selected
+                .contains(&temp.path().join("other").join("photo.jpg"))
+        );
+        assert!(
+            app.status.contains("Removed 1 selected file"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn escape_cancels_a_recursive_scan_without_changing_selection() {
+        let (_temp, mut app) = test_app();
+        app.selected.insert(app.cwd.join("clip.mp4"));
+        app.cursor = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "..")
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        assert!(app.scan_active());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+        assert!(!app.scan_active());
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Scan cancelled"), "{}", app.status);
     }
 
     #[test]

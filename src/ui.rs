@@ -83,6 +83,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_encoder_options(frame, app);
     } else if let Overlay::SavePreset { .. } = &app.overlay {
         draw_save_preset(frame, app);
+    } else if let Overlay::Scanning { .. } = &app.overlay {
+        draw_scanning(frame, app);
     } else if let Overlay::EditOption { .. } = &app.overlay {
         draw_option_editor(frame, app);
     }
@@ -164,6 +166,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         "Enter save  ·  empty removes  ·  Esc cancel"
     } else if let Overlay::SavePreset { .. } = &app.overlay {
         "Enter save  ·  existing names are overwritten  ·  Esc cancel"
+    } else if let Overlay::Scanning { .. } = &app.overlay {
+        "Scanning folder tree  ·  Esc cancel"
     } else if app.overlay == Overlay::Help {
         "? / Esc close help"
     } else if app.overlay == Overlay::EditOutput {
@@ -173,7 +177,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Screen::Running => "Esc cancel  ·  Ctrl+C cancel",
             Screen::Summary => "↑↓ scroll  ·  Enter back  ·  q quit",
             Screen::Browser if app.focus == Focus::Files => {
-                "↑↓ move  Enter toggle  Space select  Tab settings  ? help  r run  q quit"
+                if area.width >= 100 {
+                    "↑↓ move  Enter toggle  Space select  a all  A tree  u/U clear  Tab settings  ? help  r run  q quit"
+                } else {
+                    "↑↓ move  Space select  a all  A tree  u/U clear  Tab  ? help  r run  q quit"
+                }
             }
             Screen::Browser => {
                 "↑↓ choose  Enter select  ←→ quality  Tab files  ? help  r run  q quit"
@@ -844,7 +852,7 @@ fn draw_summary_detail(frame: &mut Frame, item: &SummaryItem, area: Rect) {
 }
 
 fn draw_help(frame: &mut Frame, app: &App) {
-    let area = centered_rect(frame.area(), 82, 21);
+    let area = centered_rect(frame.area(), 82, 22);
     frame.render_widget(Clear, area);
 
     let block = Block::bordered()
@@ -875,7 +883,8 @@ fn draw_help(frame: &mut Frame, app: &App) {
             Style::new().fg(BLUE).add_modifier(Modifier::BOLD),
         )),
         help_row("↑↓ / j k", "move", "Enter", "open folder / toggle file"),
-        help_row("Space", "select", "a / u", "select all / clear"),
+        help_row("Space", "select", "a / u", "all here / clear"),
+        help_row("A / U", "select / clear tree", "Esc", "cancel scan"),
         help_row("← / Backspace", "parent folder", "→", "enter folder"),
         help_row(".", "show hidden", "Tab", "switch to settings"),
         Line::from(Span::styled(
@@ -1381,6 +1390,58 @@ fn draw_save_preset(frame: &mut Frame, app: &App) {
     );
 }
 
+fn draw_scanning(frame: &mut Frame, app: &App) {
+    let (root, directories, media, warnings) = match &app.overlay {
+        Overlay::Scanning {
+            root,
+            directories,
+            media,
+            warnings,
+        } => (root.clone(), *directories, *media, *warnings),
+        _ => return,
+    };
+    let area = centered_rect(frame.area(), 80, 9);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(Span::styled(
+            " Select folder tree ",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let root_text = truncate_left(
+        &root.display().to_string(),
+        inner.width.saturating_sub(8) as usize,
+    );
+    let lines = vec![
+        Line::from(Span::styled(
+            "Scanning recursively for videos and images.",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Root ", Style::new().fg(MUTED)),
+            Span::styled(root_text, Style::new().fg(TEXT)),
+        ]),
+        Line::from(format!(
+            "Folders scanned: {directories}   Media found: {media}"
+        )),
+        Line::from(format!("Warnings: {warnings}")),
+        Line::from(Span::styled(
+            "Esc cancels. No files are selected until the scan completes.",
+            Style::new().fg(FAINT),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::new().bg(PANEL).fg(TEXT)),
+        inner,
+    );
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width.saturating_sub(2));
     let height = height.min(area.height.saturating_sub(2));
@@ -1509,6 +1570,20 @@ mod tests {
         let help = render(&mut app, 100, 30);
         assert!(help.contains("quick reference"), "{help}");
         assert!(help.contains("ffmpeg"), "{help}");
+        assert!(help.contains("select / clear tree"), "{help}");
+        app.overlay = Overlay::None;
+
+        app.overlay = Overlay::Scanning {
+            root: std::path::PathBuf::from("/media/tree"),
+            directories: 4,
+            media: 9,
+            warnings: 1,
+        };
+        let scanning = render(&mut app, 100, 30);
+        assert!(scanning.contains("Select folder tree"), "{scanning}");
+        assert!(scanning.contains("Folders scanned: 4"), "{scanning}");
+        assert!(scanning.contains("Media found: 9"), "{scanning}");
+        assert!(scanning.contains("Warnings: 1"), "{scanning}");
         app.overlay = Overlay::None;
 
         app.overlay = Overlay::EditOutput;
@@ -1597,6 +1672,22 @@ mod tests {
         assert!(editor.contains("Option -preset"), "{editor}");
         assert!(editor.contains("10"), "{editor}");
         assert!(editor.contains("removes the override"), "{editor}");
+    }
+
+    #[test]
+    fn recursive_selection_shortcuts_are_visible() {
+        let (_temp, mut app) = test_app();
+        let wide = render(&mut app, 120, 30);
+        assert!(wide.contains("a all"), "{wide}");
+        assert!(wide.contains("A tree"), "{wide}");
+        assert!(wide.contains("u/U clear"), "{wide}");
+
+        let narrow = render(&mut app, 80, 24);
+        assert!(narrow.contains("A tree"), "{narrow}");
+
+        app.overlay = Overlay::Help;
+        let help = render(&mut app, 100, 30);
+        assert!(help.contains("select / clear tree"), "{help}");
     }
 
     #[test]
