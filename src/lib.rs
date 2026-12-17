@@ -8,5 +8,6 @@ pub mod media;
 pub mod plan;
 pub mod presets;
 pub mod scan;
+pub mod stream_plan;
 pub mod tools;
 pub mod ui;

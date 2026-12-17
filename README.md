@@ -26,6 +26,7 @@ Every time MediaMill starts, it asks FFmpeg for its catalog:
 
 - video encoders from `ffmpeg -encoders`
 - codec names, flags, and descriptions from `ffmpeg -codecs`
+- audio decoder availability from `ffmpeg -codecs`
 - hardware acceleration methods from `ffmpeg -hwaccels`
 - filters from `ffmpeg -filters`
 - containers from `ffmpeg -formats`
@@ -255,6 +256,15 @@ other codecs to AAC 256k. WebM and Ogg copy Opus/Vorbis and otherwise encode Opu
 160k. `AAC 256k` is not offered for WebM/Ogg, and `Opus 160k` is offered only for
 MP4, MOV, Matroska, WebM, and Ogg.
 
+Audio tracks are mapped only when the installed FFmpeg reports a decoder for their
+codec. Tracks with no available decoder are omitted from the output and listed in
+the job report instead of aborting the entire conversion. Video uses FFmpeg's
+preferred video-stream scoring, including default disposition and resolution,
+rather than assuming the first video stream is the main picture.
+`AAC 256k` and `Opus 160k` require their FFmpeg audio encoder to be present and are
+disabled otherwise. If an Auto-mode encoder is missing, MediaMill preserves tracks
+that can still be copied and reports the tracks it had to omit.
+
 #### Codec guidance
 
 The codec picker has two sections: common codecs first, then all other codecs that
@@ -416,6 +426,12 @@ reason instead of failing inside ImageMagick.
   **Overwrite** enabled.
 - Encoding happens in a hidden temporary file in the target folder. Only a
   successful encode is moved into place; failed and cancelled jobs are cleaned up.
+- Before encoding, MediaMill probes the selected video streams, validates the
+  chosen encoder/container combination with a short synthetic encode, runs a short
+  canary for hardware pipelines, and decodes AVIF inputs. Files with audio tracks
+  that cannot be decoded are listed in a Preflight review. `Enter` continues with
+  the available files and `Esc` returns to the browser. Preflight runs synchronously
+  and can pause briefly on large or hardware-heavy batches.
 - Video outputs use the selected FFmpeg muxer. Subtitles, data streams, and
   attachments are not carried over.
 - MP4, MOV, and 3GP outputs use the MP4 fast-start layout.
@@ -434,13 +450,15 @@ synthetic demo media only and contain no personal paths or files. They are attac
 to the GitHub Release for that version rather than committed to Git, so the
 repository does not grow with every release.
 
-![MediaMill 0.6.0 main interface after recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.6.0/v0.6.0-main.png)
+![MediaMill 0.7.0 main interface after recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.7.0/v0.7.0-main.png)
 
-![MediaMill 0.6.0 help showing recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.6.0/v0.6.0-help.png)
+![MediaMill 0.7.0 preflight warning for an undecodable audio track](https://github.com/aaaleid/mediamill/releases/download/v0.7.0/v0.7.0-preflight.png)
 
-![MediaMill 0.6.0 codec picker](https://github.com/aaaleid/mediamill/releases/download/v0.6.0/v0.6.0-codec-picker.png)
+![MediaMill 0.7.0 help showing recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.7.0/v0.7.0-help.png)
 
-The previous 0.5.2, 0.5.1, 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived as
+![MediaMill 0.7.0 codec picker](https://github.com/aaaleid/mediamill/releases/download/v0.7.0/v0.7.0-codec-picker.png)
+
+The previous 0.6.0, 0.5.2, 0.5.1, 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived as
 GitHub Release assets.
 
 ## Development

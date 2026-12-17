@@ -1,12 +1,15 @@
 //! Command construction and the background batch runner.
 
 use crate::capabilities::Backend;
+use crate::capabilities::Capabilities;
 use crate::config::{
-    AudioMode, ImageFormatInfo, ImageFormatKind, MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, VideoConfig,
+    AudioMode, EncodeOptions, ImageFormatInfo, ImageFormatKind, MAX_IMAGE_QUALITY,
+    MIN_IMAGE_QUALITY, VideoConfig,
 };
 use crate::media::{MediaInfo, MediaKind, is_avif, probe};
 use crate::plan::{Job, same_file};
-use crate::tools::{avifenc_usable, on_path};
+use crate::stream_plan::{StreamPlan, plan_video_streams};
+use crate::tools::{avifenc_usable, capture_with_timeout, on_path};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -30,6 +33,7 @@ pub struct JobOutcome {
     pub output_bytes: u64,
     pub elapsed: Duration,
     pub error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 impl JobOutcome {
@@ -65,11 +69,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(jobs: Vec<Job>) -> Self {
+    pub fn start(jobs: Vec<Job>, capabilities: Capabilities) -> Self {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let join = thread::spawn(move || run_batch(jobs, sender, worker_cancel));
+        let join = thread::spawn(move || run_batch(jobs, capabilities, sender, worker_cancel));
 
         Self {
             events: receiver,
@@ -89,7 +93,12 @@ impl Engine {
     }
 }
 
-fn run_batch(jobs: Vec<Job>, sender: Sender<EngineEvent>, cancel: Arc<AtomicBool>) {
+fn run_batch(
+    jobs: Vec<Job>,
+    capabilities: Capabilities,
+    sender: Sender<EngineEvent>,
+    cancel: Arc<AtomicBool>,
+) {
     let mut cancelled = false;
 
     for (index, job) in jobs.iter().enumerate() {
@@ -99,7 +108,7 @@ fn run_batch(jobs: Vec<Job>, sender: Sender<EngineEvent>, cancel: Arc<AtomicBool
         }
 
         let _ = sender.send(EngineEvent::JobStarted { index });
-        let outcome = encode_job(job, index, &sender, &cancel);
+        let outcome = encode_job(job, index, &capabilities, &sender, &cancel);
         if outcome.error.as_deref() == Some(CANCELLED_MESSAGE) {
             cancelled = true;
         }
@@ -116,18 +125,23 @@ fn run_batch(jobs: Vec<Job>, sender: Sender<EngineEvent>, cancel: Arc<AtomicBool
 fn encode_job(
     job: &Job,
     index: usize,
+    capabilities: &Capabilities,
     sender: &Sender<EngineEvent>,
     cancel: &AtomicBool,
 ) -> JobOutcome {
     let started = Instant::now();
     let input_bytes = fs::metadata(&job.source).map(|m| m.len()).unwrap_or(0);
 
-    let result = if cancel.load(Ordering::Relaxed) {
-        Err(CANCELLED_MESSAGE.to_string())
+    let (result, warnings) = if cancel.load(Ordering::Relaxed) {
+        (Err(CANCELLED_MESSAGE.to_string()), Vec::new())
     } else {
         match job.kind {
-            MediaKind::Video => encode_video(job, index, sender, cancel),
-            MediaKind::Image => encode_image(job, index, sender, cancel),
+            MediaKind::Video => {
+                let result = encode_video(job, index, capabilities, sender, cancel);
+                let warnings = result.clone().unwrap_or_default();
+                (result.map(|_| ()), warnings)
+            }
+            MediaKind::Image => (encode_image(job, index, sender, cancel), Vec::new()),
         }
     };
 
@@ -145,22 +159,26 @@ fn encode_job(
         output_bytes,
         elapsed: started.elapsed(),
         error: result.err(),
+        warnings,
     }
 }
 
 fn encode_video(
     job: &Job,
     index: usize,
+    capabilities: &Capabilities,
     sender: &Sender<EngineEvent>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     require_tool("ffmpeg", "FFmpeg is required for video conversion.")?;
     require_tool("ffprobe", "ffprobe is required to inspect video files.")?;
 
     ensure_safe_target(job)?;
     ensure_parent(&job.target)?;
 
-    let info = probe(&job.source)?;
+    let mut info = probe(&job.source)?;
+    let plan = plan_video_streams(&info, &job.options.video, capabilities)?;
+    info.select_video(plan.video)?;
     let duration = info.duration;
     let extension = job
         .target
@@ -174,7 +192,7 @@ fn encode_video(
     let (log_path, log_file) = create_log_file()?;
     let log = TempPath::new(log_path);
 
-    let mut command = build_video_command(job, &info, output_temp.path())?;
+    let mut command = build_video_command_with_plan(job, &info, &plan, output_temp.path())?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -204,7 +222,8 @@ fn encode_video(
         return Err(tool_error("ffmpeg", &stderr, status.code()));
     }
 
-    output_temp.persist(&job.target, job.options.overwrite)
+    output_temp.persist(&job.target, job.options.overwrite)?;
+    Ok(plan.warnings)
 }
 
 fn encode_image(
@@ -377,14 +396,34 @@ struct VideoPipeline {
     pixel_format: Option<String>,
 }
 
-fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Result<Command, String> {
+fn build_video_command_with_plan(
+    job: &Job,
+    info: &MediaInfo,
+    plan: &StreamPlan,
+    output: &Path,
+) -> Result<Command, String> {
+    build_video_command_internal(job, info, plan, output, None)
+}
+
+fn build_video_command_internal(
+    job: &Job,
+    info: &MediaInfo,
+    plan: &StreamPlan,
+    output: &Path,
+    duration_limit: Option<Duration>,
+) -> Result<Command, String> {
     let video = &job.options.video;
     let pipeline = build_video_pipeline(video, info)?;
     let mut command = Command::new("ffmpeg");
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     command.args(&pipeline.before_input);
     command.arg("-i").arg(&job.source);
-    command.args(["-map", "0:v:0", "-map", "0:a?"]);
+    command.arg("-map").arg(format!("0:{}", plan.video));
+    if video.audio != AudioMode::Mute {
+        for audio in &plan.audio {
+            command.arg("-map").arg(format!("0:{}", audio.index));
+        }
+    }
 
     if !pipeline.filters.is_empty() {
         command.arg("-vf").arg(pipeline.filters.join(","));
@@ -402,20 +441,22 @@ fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Result<Com
         command.args(["-pix_fmt", pixel_format]);
     }
 
-    if !info.audio_codecs.is_empty() {
+    if video.audio == AudioMode::Mute {
+        command.arg("-an");
+    } else if !plan.audio.is_empty() {
         match video.audio {
             AudioMode::Auto => {
                 if matches!(video.container.as_str(), "webm" | "ogg") {
-                    if info
-                        .audio_codecs
+                    if plan
+                        .audio
                         .iter()
-                        .all(|codec| matches!(codec.as_str(), "opus" | "vorbis"))
+                        .all(|audio| matches!(audio.codec.as_str(), "opus" | "vorbis"))
                     {
                         command.args(["-c:a", "copy"]);
                     } else {
                         command.args(["-c:a", "libopus", "-b:a", "160k"]);
                     }
-                } else if info.audio_codecs.iter().all(|codec| codec == "aac") {
+                } else if plan.audio.iter().all(|audio| audio.codec == "aac") {
                     command.args(["-c:a", "copy"]);
                 } else {
                     command.args(["-c:a", "aac", "-b:a", "256k"]);
@@ -431,8 +472,6 @@ fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Result<Com
                 command.arg("-an");
             }
         }
-    } else if video.audio == AudioMode::Mute {
-        command.arg("-an");
     }
 
     if job.options.strip_metadata {
@@ -445,9 +484,123 @@ fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Result<Com
     if matches!(video.container.as_str(), "mp4" | "mov" | "3gp") {
         command.args(["-movflags", "+faststart"]);
     }
+    if let Some(duration) = duration_limit {
+        command.args(["-t", &format!("{:.3}", duration.as_secs_f64())]);
+    }
     command.args(["-progress", "pipe:1", "-nostats"]);
     command.arg(output);
     Ok(command)
+}
+
+pub fn validate_output_configuration(options: &EncodeOptions) -> Result<(), String> {
+    let video = &options.video;
+    let info = MediaInfo {
+        width: Some(128),
+        height: Some(128),
+        pixel_format: Some("yuv420p".to_string()),
+        ..MediaInfo::default()
+    };
+    let pipeline = build_video_pipeline(video, &info)?;
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    command.args(&pipeline.before_input);
+    command.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=128x128:r=5",
+        "-t",
+        "0.2",
+        "-an",
+    ]);
+    if !pipeline.filters.is_empty() {
+        command.arg("-vf").arg(pipeline.filters.join(","));
+    }
+    command.args(["-c:v", &video.encoder]);
+    command.args(&pipeline.encoder_args);
+    if video.encoder.ends_with("_videotoolbox") {
+        command.args(["-allow_sw", "0"]);
+    }
+    for (name, value) in &video.options {
+        command.arg(format!("-{name}")).arg(value);
+    }
+    if let Some(pixel_format) = &pipeline.pixel_format {
+        command.args(["-pix_fmt", pixel_format]);
+    }
+    command.arg("-f").arg(&video.container);
+
+    let output = temp_path_in(&env::temp_dir(), &video.container_extension);
+    command.arg(&output);
+    let result = capture_with_timeout(&mut command, Duration::from_secs(30));
+    let _ = fs::remove_file(&output);
+    let capture = result.map_err(|err| format!("could not start ffmpeg: {err}"))?;
+    if capture.timed_out {
+        return Err("the output configuration preflight timed out".to_string());
+    }
+    if !capture.success {
+        return Err(format!(
+            "the selected output configuration is not supported: {}",
+            tool_error("ffmpeg", &capture.stderr, capture.code)
+        ));
+    }
+    Ok(())
+}
+
+pub fn preflight_video_job(job: &Job, capabilities: &Capabilities) -> Result<Vec<String>, String> {
+    let mut info = probe(&job.source)?;
+    let plan = plan_video_streams(&info, &job.options.video, capabilities)?;
+    info.select_video(plan.video)?;
+    let extension = job
+        .target
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("mp4");
+    let output = temp_path_in(&env::temp_dir(), extension);
+    let mut command =
+        build_video_command_internal(job, &info, &plan, &output, Some(Duration::from_millis(200)))?;
+    let result = capture_with_timeout(&mut command, Duration::from_secs(60));
+    let _ = fs::remove_file(&output);
+    let capture = result.map_err(|err| format!("could not start ffmpeg: {err}"))?;
+    if capture.timed_out {
+        return Err("the source preflight timed out".to_string());
+    }
+    if !capture.success {
+        return Err(tool_error("ffmpeg", &capture.stderr, capture.code));
+    }
+    Ok(plan.warnings)
+}
+
+pub fn validate_avif_input(path: &Path) -> Result<(), String> {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "null", "-"]);
+    let result = capture_with_timeout(&mut command, Duration::from_secs(30));
+    let capture = result.map_err(|err| format!("could not start ffmpeg: {err}"))?;
+    if capture.timed_out {
+        return Err("the AVIF decode preflight timed out".to_string());
+    }
+    if !capture.success {
+        return Err(tool_error("ffmpeg", &capture.stderr, capture.code));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn build_video_command(job: &Job, info: &MediaInfo, output: &Path) -> Result<Command, String> {
+    let capabilities = Capabilities::fixture();
+    let plan = plan_video_streams(info, &job.options.video, &capabilities)?;
+    let mut selected = info.clone();
+    selected.select_video(plan.video)?;
+    build_video_command_with_plan(job, &selected, &plan, output)
 }
 
 fn build_video_pipeline(video: &VideoConfig, info: &MediaInfo) -> Result<VideoPipeline, String> {
@@ -953,7 +1106,7 @@ mod tests {
     use super::*;
     use crate::capabilities::{Backend, Capabilities, PipelineDevice};
     use crate::config::ImageFormatKind;
-    use crate::media::MediaKind;
+    use crate::media::{AudioStreamInfo, MediaKind, VideoStreamInfo};
     use crate::plan::{EncodeOptions, Job};
     use std::path::PathBuf;
 
@@ -1000,7 +1153,29 @@ mod tests {
         MediaInfo {
             duration: Some(10.0),
             audio_codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
+            video_codec: Some("av1".to_string()),
+            width: Some(1920),
+            height: Some(1080),
             pixel_format: Some("yuv420p".to_string()),
+            video_streams: vec![VideoStreamInfo {
+                index: 0,
+                codec: "av1".to_string(),
+                width: 1920,
+                height: 1080,
+                pixel_format: Some("yuv420p".to_string()),
+                default: true,
+                attached_pic: false,
+            }],
+            audio_streams: codecs
+                .iter()
+                .enumerate()
+                .map(|(offset, codec)| AudioStreamInfo {
+                    index: offset + 1,
+                    codec: (*codec).to_string(),
+                    channels: 2,
+                    default: offset == 0,
+                })
+                .collect(),
             ..MediaInfo::default()
         }
     }
@@ -1338,6 +1513,60 @@ mod tests {
         let args = command_args(&command);
         assert!(contains_sequence(&args, &["-f", "matroska"]));
         assert!(!args.iter().any(|arg| arg == "-movflags"));
+    }
+
+    #[test]
+    fn drops_undecodable_audio_and_maps_only_selected_streams() {
+        let capabilities = Capabilities::fixture();
+        let info = MediaInfo {
+            duration: Some(10.0),
+            video_codec: Some("av1".to_string()),
+            width: Some(1920),
+            height: Some(1080),
+            pixel_format: Some("yuv420p".to_string()),
+            audio_codecs: vec!["aac".to_string(), "apple_apac".to_string()],
+            video_streams: vec![VideoStreamInfo {
+                index: 0,
+                codec: "av1".to_string(),
+                width: 1920,
+                height: 1080,
+                pixel_format: Some("yuv420p".to_string()),
+                default: true,
+                attached_pic: false,
+            }],
+            audio_streams: vec![
+                AudioStreamInfo {
+                    index: 1,
+                    codec: "aac".to_string(),
+                    channels: 2,
+                    default: true,
+                },
+                AudioStreamInfo {
+                    index: 2,
+                    codec: "apple_apac".to_string(),
+                    channels: 4,
+                    default: false,
+                },
+            ],
+            ..MediaInfo::default()
+        };
+        let job = video_job();
+        let plan = plan_video_streams(&info, &job.options.video, &capabilities).unwrap();
+        assert_eq!(plan.video, 0);
+        assert_eq!(plan.audio.len(), 1);
+        assert_eq!(plan.audio[0].codec, "aac");
+        assert!(plan.warnings[0].contains("apple_apac"));
+
+        let mut selected = info;
+        selected.select_video(plan.video).unwrap();
+        let command =
+            build_video_command_with_plan(&job, &selected, &plan, Path::new("out.mp4")).unwrap();
+        let args = command_args(&command);
+        assert!(contains_sequence(&args, &["-map", "0:0"]));
+        assert!(contains_sequence(&args, &["-map", "0:1"]));
+        assert!(!args.iter().any(|arg| arg == "0:2"));
+        assert!(!args.iter().any(|arg| arg == "0:a?"));
+        assert!(contains_sequence(&args, &["-c:a", "copy"]));
     }
 
     #[test]

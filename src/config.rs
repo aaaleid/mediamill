@@ -67,6 +67,14 @@ impl AudioMode {
             AudioMode::Opus160 => matches!(container, "mp4" | "mov" | "matroska" | "webm" | "ogg"),
         }
     }
+
+    pub fn required_encoder(self) -> Option<&'static str> {
+        match self {
+            AudioMode::Auto | AudioMode::Mute => None,
+            AudioMode::Aac256 => Some("aac"),
+            AudioMode::Opus160 => Some("libopus"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +311,13 @@ impl VideoConfig {
                 self.audio.label(),
                 self.container
             ));
+        }
+        if let Some(encoder) = self.audio.required_encoder() {
+            if !capabilities.audio_encoder_available(encoder) {
+                return Err(format!(
+                    "audio encoder {encoder} is not available in this FFmpeg build"
+                ));
+            }
         }
 
         if encoder.backend.is_hardware() {

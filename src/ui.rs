@@ -83,6 +83,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_encoder_options(frame, app);
     } else if let Overlay::SavePreset { .. } = &app.overlay {
         draw_save_preset(frame, app);
+    } else if let Overlay::Preflight { .. } = &app.overlay {
+        draw_preflight(frame, app);
     } else if let Overlay::Scanning { .. } = &app.overlay {
         draw_scanning(frame, app);
     } else if let Overlay::EditOption { .. } = &app.overlay {
@@ -168,6 +170,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         "Enter save  ·  existing names are overwritten  ·  Esc cancel"
     } else if let Overlay::Scanning { .. } = &app.overlay {
         "Scanning folder tree  ·  Esc cancel"
+    } else if let Overlay::Preflight { .. } = &app.overlay {
+        "Enter continue  ·  Esc cancel"
     } else if app.overlay == Overlay::Help {
         "? / Esc close help"
     } else if app.overlay == Overlay::EditOutput {
@@ -1442,6 +1446,53 @@ fn draw_scanning(frame: &mut Frame, app: &App) {
     ];
     frame.render_widget(
         Paragraph::new(lines).style(Style::new().bg(PANEL).fg(TEXT)),
+        inner,
+    );
+}
+
+fn draw_preflight(frame: &mut Frame, app: &App) {
+    let lines = match &app.overlay {
+        Overlay::Preflight { lines } => lines,
+        _ => return,
+    };
+    let height = (lines.len().min(12) as u16 + 6).min(20);
+    let area = centered_rect(frame.area(), 120, height);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(WARN))
+        .title(Line::from(Span::styled(
+            " Preflight ",
+            Style::new().fg(WARN).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let width = inner.width.saturating_sub(2) as usize;
+    let mut text = vec![Line::from(Span::styled(
+        "The following issues were found before encoding:",
+        Style::new().fg(TEXT),
+    ))];
+    for line in lines.iter().take(12) {
+        text.push(Line::from(Span::styled(
+            format!("  {}", truncate_right(line, width.saturating_sub(2))),
+            Style::new().fg(WARN),
+        )));
+    }
+    if lines.len() > 12 {
+        text.push(Line::from(Span::styled(
+            format!("  … and {} more", lines.len() - 12),
+            Style::new().fg(MUTED),
+        )));
+    }
+    text.push(Line::from(""));
+    text.push(Line::from(Span::styled(
+        "Enter continues with the available files. Esc returns to the browser.",
+        Style::new().fg(MUTED),
+    )));
+    frame.render_widget(
+        Paragraph::new(text).style(Style::new().bg(PANEL).fg(TEXT)),
         inner,
     );
 }

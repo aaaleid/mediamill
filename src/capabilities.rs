@@ -158,7 +158,9 @@ pub struct ContainerInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Capabilities {
     pub encoders: Vec<EncoderEntry>,
+    pub audio_encoders: BTreeSet<String>,
     pub codec_catalog: BTreeMap<String, CodecInfo>,
+    pub audio_decoders: BTreeSet<String>,
     pub hwaccels: Vec<String>,
     pub filters: BTreeSet<String>,
     pub devices: Vec<PipelineDevice>,
@@ -184,11 +186,17 @@ impl Capabilities {
         let mut capabilities = Self::default();
 
         match run_ffmpeg(&["-encoders"]) {
-            Ok(output) => capabilities.encoders = parse_encoders(&output),
+            Ok(output) => {
+                capabilities.audio_encoders = parse_audio_encoders(&output);
+                capabilities.encoders = parse_encoders(&output);
+            }
             Err(err) => capabilities.warnings.push(err),
         }
         match run_ffmpeg(&["-codecs"]) {
-            Ok(output) => capabilities.codec_catalog = parse_codec_catalog(&output),
+            Ok(output) => {
+                capabilities.audio_decoders = parse_audio_decoders(&output);
+                capabilities.codec_catalog = parse_codec_catalog(&output);
+            }
             Err(err) => capabilities.warnings.push(err),
         }
         match run_ffmpeg(&["-hwaccels"]) {
@@ -256,6 +264,19 @@ impl Capabilities {
 
     pub fn codec_info(&self, codec: &str) -> Option<&CodecInfo> {
         self.codec_catalog.get(codec)
+    }
+
+    pub fn audio_decodable(&self, codec: &str) -> bool {
+        self.audio_decoders.contains(codec)
+    }
+
+    pub fn audio_encoder_available(&self, encoder: &str) -> bool {
+        self.audio_encoders.contains(encoder)
+    }
+
+    pub fn video_decodable(&self, codec: &str) -> bool {
+        self.codec_info(codec)
+            .is_some_and(|codec| codec.decode && codec.video)
     }
 
     pub fn encoder(&self, name: &str) -> Option<&EncoderEntry> {
@@ -338,6 +359,7 @@ impl Capabilities {
                     backend: Backend::Software,
                 },
             ],
+            audio_encoders: BTreeSet::from(["aac".to_string(), "libopus".to_string()]),
             codec_catalog: BTreeMap::from([
                 (
                     "av1".to_string(),
@@ -378,6 +400,18 @@ impl Capabilities {
                         lossless: false,
                     },
                 ),
+            ]),
+            audio_decoders: BTreeSet::from([
+                "aac".to_string(),
+                "ac3".to_string(),
+                "dca".to_string(),
+                "dts".to_string(),
+                "eac3".to_string(),
+                "flac".to_string(),
+                "mp3".to_string(),
+                "opus".to_string(),
+                "pcm_s16le".to_string(),
+                "vorbis".to_string(),
             ]),
             hwaccels: vec!["cuda".to_string(), "vaapi".to_string(), "qsv".to_string()],
             filters,
@@ -517,6 +551,33 @@ fn parse_encoders(output: &str) -> Vec<EncoderEntry> {
     encoders
 }
 
+fn parse_audio_encoders(output: &str) -> BTreeSet<String> {
+    let mut encoders = BTreeSet::new();
+    let mut in_list = false;
+
+    for line in output.lines() {
+        if !in_list {
+            if is_list_separator(line) {
+                in_list = true;
+            }
+            continue;
+        }
+        let line = line.trim_start();
+        let Some(flags) = line.split_whitespace().next() else {
+            continue;
+        };
+        if !flags.starts_with('A') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let _flags = parts.next();
+        if let Some(name) = parts.next() {
+            encoders.insert(name.to_string());
+        }
+    }
+    encoders
+}
+
 fn codec_from_description(description: &str) -> Option<&str> {
     let (_, rest) = description.rsplit_once("(codec ")?;
     rest.split_once(')').map(|(codec, _)| codec.trim())
@@ -526,6 +587,7 @@ struct CodecFlags {
     decode: bool,
     encode: bool,
     video: bool,
+    audio: bool,
     intra_only: bool,
     lossy: bool,
     lossless: bool,
@@ -540,10 +602,40 @@ fn parse_codec_flags(flags: &str) -> Option<CodecFlags> {
         decode: chars[0] == 'D',
         encode: chars[1] == 'E',
         video: chars[2] == 'V',
+        audio: chars[2] == 'A',
         intra_only: chars[3] == 'I',
         lossy: chars[4] == 'L',
         lossless: chars[5] == 'S',
     })
+}
+
+fn parse_audio_decoders(output: &str) -> BTreeSet<String> {
+    let mut decoders = BTreeSet::new();
+    let mut in_list = false;
+
+    for line in output.lines() {
+        if !in_list {
+            if is_list_separator(line) {
+                in_list = true;
+            }
+            continue;
+        }
+
+        let line = line.trim_start();
+        let Some((flags, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(flags) = parse_codec_flags(flags) else {
+            continue;
+        };
+        if !flags.decode || !flags.audio {
+            continue;
+        }
+        if let Some(id) = rest.split_whitespace().next() {
+            decoders.insert(id.to_string());
+        }
+    }
+    decoders
 }
 
 fn strip_codec_lists(description: &str) -> String {
@@ -1022,7 +1114,9 @@ Codecs:
  .EVIL. a64_multi Multicolor charset for Commodore 64 (encoders: a64multi)
  DEV..S ffv1 FFmpeg video codec #1 (encoders: ffv1 ffv1_vulkan)
  DEV.L. nodesc
- .E.A.. aac AAC (Advanced Audio Coding) (encoders: aac)
+ DEA.L. aac AAC (Advanced Audio Coding) (decoders: aac) (encoders: aac)
+ ..A.L. apple_apac Apple Positional Audio Codec
+ DEA.L. dts DCA (DTS Coherent Acoustics) (decoders: dca) (encoders: dca)
 "#;
 
     #[test]
@@ -1042,6 +1136,13 @@ Codecs:
             .unwrap();
         assert_eq!(nvenc.codec, "av1");
         assert_eq!(nvenc.backend, Backend::Nvenc);
+    }
+
+    #[test]
+    fn parses_audio_encoder_names() {
+        let encoders = parse_audio_encoders(ENCODERS);
+        assert!(encoders.contains("aac"));
+        assert!(!encoders.contains("libx264"));
     }
 
     #[test]
@@ -1094,6 +1195,15 @@ Codecs:
             None
         );
         assert!(!catalog.contains_key("aac"));
+    }
+
+    #[test]
+    fn parses_audio_decoder_capabilities() {
+        let decoders = parse_audio_decoders(CODECS);
+        assert!(decoders.contains("aac"));
+        assert!(decoders.contains("dts"));
+        assert!(!decoders.contains("apple_apac"));
+        assert!(!decoders.contains("av1"));
     }
 
     #[test]

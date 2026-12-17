@@ -7,11 +7,15 @@ use crate::config::{
     ImageFormatKind, MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, SavedCodecChoice, SavedDefaults,
     VideoConfig,
 };
-use crate::engine::{CANCELLED_MESSAGE, Engine, EngineEvent, JobOutcome};
-use crate::media::{MediaKind, format_bytes, media_kind};
-use crate::plan::{Job, Skipped, plan_jobs_with_image_support};
+use crate::engine::{
+    CANCELLED_MESSAGE, Engine, EngineEvent, JobOutcome, preflight_video_job, validate_avif_input,
+    validate_output_configuration,
+};
+use crate::media::{MediaKind, format_bytes, is_avif, media_kind, probe};
+use crate::plan::{Job, Plan, Skipped, plan_jobs_with_image_support};
 use crate::presets;
 use crate::scan::{self, ScanMessage, ScanOutcome};
+use crate::stream_plan::plan_video_streams;
 use crate::tools::Tools;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -160,6 +164,9 @@ pub enum Overlay {
         media: usize,
         warnings: usize,
     },
+    Preflight {
+        lines: Vec<String>,
+    },
     EditOption {
         cursor: usize,
         name: String,
@@ -242,6 +249,7 @@ pub struct App {
     engine: Option<Engine>,
     batch_finished: bool,
     scan: Option<ActiveScan>,
+    pending_batch: Option<Plan>,
 }
 
 struct ActiveScan {
@@ -368,6 +376,7 @@ impl App {
             engine: None,
             batch_finished: false,
             scan: None,
+            pending_batch: None,
         };
 
         if let Some(file) = preselected {
@@ -683,6 +692,24 @@ impl App {
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
             self.interrupt();
+            return;
+        }
+
+        if matches!(&self.overlay, Overlay::Preflight { .. }) {
+            match key.code {
+                KeyCode::Enter => {
+                    if let Some(plan) = self.pending_batch.take() {
+                        self.overlay = Overlay::None;
+                        self.begin_batch(plan);
+                    }
+                }
+                KeyCode::Esc => {
+                    self.pending_batch = None;
+                    self.overlay = Overlay::None;
+                    self.set_status("Batch cancelled before encoding.", StatusKind::Info);
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -1747,18 +1774,28 @@ impl App {
             }
             Setting::Audio => {
                 for mode in AUDIO_MODES {
-                    let enabled = mode.supported_in_container(&self.video.container);
+                    let container_ok = mode.supported_in_container(&self.video.container);
+                    let encoder_ok = mode
+                        .required_encoder()
+                        .is_none_or(|name| self.capabilities.audio_encoder_available(name));
+                    let enabled = container_ok && encoder_ok;
+                    let detail = if !container_ok {
+                        format!(
+                            "Not supported in {}. {}",
+                            self.video.container,
+                            mode.description()
+                        )
+                    } else if !encoder_ok {
+                        format!(
+                            "Audio encoder {} is not available in this FFmpeg build.",
+                            mode.required_encoder().unwrap_or("required")
+                        )
+                    } else {
+                        mode.description().to_string()
+                    };
                     options.push(PickerOption {
                         label: mode.label().to_string(),
-                        detail: if enabled {
-                            mode.description().to_string()
-                        } else {
-                            format!(
-                                "Not supported in {}. {}",
-                                self.video.container,
-                                mode.description()
-                            )
-                        },
+                        detail,
                         value: mode.label().to_string(),
                         enabled,
                         note: None,
@@ -2352,7 +2389,7 @@ impl App {
         }
 
         let files: Vec<PathBuf> = self.selected.iter().cloned().collect();
-        let plan =
+        let mut plan =
             plan_jobs_with_image_support(&files, &self.options(), &self.capabilities.image_support);
         if plan.jobs.is_empty() {
             let reason = plan
@@ -2364,6 +2401,110 @@ impl App {
             return;
         }
 
+        let has_video = plan.jobs.iter().any(|job| job.kind == MediaKind::Video);
+        if has_video {
+            if let Err(error) = validate_output_configuration(&self.options()) {
+                self.set_status(
+                    format!("Output configuration is not supported: {error}"),
+                    StatusKind::Error,
+                );
+                return;
+            }
+        }
+
+        let mut preflight_lines = Vec::new();
+        let mut kept_jobs = Vec::with_capacity(plan.jobs.len());
+        for job in std::mem::take(&mut plan.jobs) {
+            let name = job
+                .source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| job.source.display().to_string());
+            match job.kind {
+                MediaKind::Video => {
+                    let video_plan = probe(&job.source).and_then(|info| {
+                        plan_video_streams(&info, &job.options.video, &self.capabilities)
+                    });
+                    match video_plan {
+                        Ok(video_plan) => {
+                            for warning in &video_plan.warnings {
+                                preflight_lines.push(format!("{name}: {warning}"));
+                            }
+                            let hardware_pipeline = job.options.video.decode_hw
+                                || job.options.video.scale_hw
+                                || Backend::from_encoder_name(&job.options.video.encoder)
+                                    .is_hardware();
+                            if hardware_pipeline {
+                                match preflight_video_job(&job, &self.capabilities) {
+                                    Ok(_) => kept_jobs.push(job),
+                                    Err(error) => {
+                                        preflight_lines.push(format!(
+                                            "{name}: hardware preflight failed: {error}"
+                                        ));
+                                        plan.skipped.push(Skipped {
+                                            source: job.source,
+                                            target: Some(job.target),
+                                            reason: format!("hardware preflight failed: {error}"),
+                                        });
+                                    }
+                                }
+                            } else {
+                                kept_jobs.push(job);
+                            }
+                        }
+                        Err(error) => {
+                            preflight_lines.push(format!("{name}: {error}"));
+                            plan.skipped.push(Skipped {
+                                source: job.source,
+                                target: Some(job.target),
+                                reason: format!("input preflight failed: {error}"),
+                            });
+                        }
+                    }
+                }
+                MediaKind::Image => {
+                    if is_avif(&job.source) {
+                        match validate_avif_input(&job.source) {
+                            Ok(()) => kept_jobs.push(job),
+                            Err(error) => {
+                                preflight_lines
+                                    .push(format!("{name}: AVIF decode failed: {error}"));
+                                plan.skipped.push(Skipped {
+                                    source: job.source,
+                                    target: Some(job.target),
+                                    reason: format!("AVIF decode failed: {error}"),
+                                });
+                            }
+                        }
+                    } else {
+                        kept_jobs.push(job);
+                    }
+                }
+            }
+        }
+        plan.jobs = kept_jobs;
+
+        if plan.jobs.is_empty() {
+            let reason = plan
+                .skipped
+                .first()
+                .map(|skipped| skipped.reason.clone())
+                .unwrap_or_else(|| "nothing could be queued".to_string());
+            self.set_status(format!("Nothing to encode: {reason}"), StatusKind::Warn);
+            return;
+        }
+
+        if preflight_lines.is_empty() {
+            self.begin_batch(plan);
+        } else {
+            self.pending_batch = Some(plan);
+            self.overlay = Overlay::Preflight {
+                lines: preflight_lines,
+            };
+        }
+    }
+
+    fn begin_batch(&mut self, plan: Plan) {
         let job_count = plan.jobs.len();
         let skipped_count = plan.skipped.len();
         self.jobs = plan.jobs;
@@ -2390,7 +2531,7 @@ impl App {
             format!("Encoding {job_count} file(s).")
         };
         self.status_kind = StatusKind::Info;
-        self.engine = Some(Engine::start(self.jobs.clone()));
+        self.engine = Some(Engine::start(self.jobs.clone(), self.capabilities.clone()));
     }
 
     pub fn drain_scan(&mut self) {
@@ -2676,6 +2817,12 @@ impl App {
             .iter()
             .filter(|item| item.status == SummaryStatus::Skipped)
             .count();
+        let warned = self
+            .outcomes
+            .iter()
+            .filter_map(|outcome| outcome.as_ref())
+            .filter(|outcome| outcome.succeeded() && !outcome.warnings.is_empty())
+            .count();
 
         if self.worker_lost {
             self.set_status(
@@ -2693,9 +2840,14 @@ impl App {
                 StatusKind::Warn,
             );
         } else if successes > 0 {
+            let warning_note = if warned > 0 {
+                format!(", {warned} with warnings")
+            } else {
+                String::new()
+            };
             self.set_status(
                 format!(
-                    "Finished: {successes} converted{}.",
+                    "Finished: {successes} converted{warning_note}{}.",
                     if skipped > 0 {
                         format!(", {skipped} skipped")
                     } else {
@@ -2718,9 +2870,11 @@ impl App {
                 .and_then(|outcome| outcome.as_ref());
 
             let (status, message, output_bytes) = match outcome {
-                Some(outcome) if outcome.succeeded() => {
-                    (SummaryStatus::Success, None, outcome.output_bytes)
-                }
+                Some(outcome) if outcome.succeeded() => (
+                    SummaryStatus::Success,
+                    (!outcome.warnings.is_empty()).then(|| outcome.warnings.join(" ")),
+                    outcome.output_bytes,
+                ),
                 Some(outcome) if outcome.error.as_deref() == Some(CANCELLED_MESSAGE) => (
                     SummaryStatus::Cancelled,
                     Some(CANCELLED_MESSAGE.to_string()),
@@ -3639,6 +3793,22 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_audio_encoders_disable_explicit_modes() {
+        let (_temp, mut app) = test_app();
+        app.capabilities.audio_encoders.remove("libopus");
+        let (_, modes) = app.picker_data(Setting::Audio).unwrap();
+        let opus = modes
+            .iter()
+            .find(|option| option.value == "Opus 160k")
+            .unwrap();
+        assert!(!opus.enabled);
+        assert!(opus.detail.contains("libopus"), "{}", opus.detail);
+
+        app.video.audio = AudioMode::Opus160;
+        assert!(app.validate_preset(&app.options()).is_err());
+    }
+
+    #[test]
     fn save_preset_dialog_saves_from_the_keyboard() {
         let (temp, mut app) = test_app();
         app.presets_path = Some(temp.path().join("presets.json"));
@@ -3718,5 +3888,50 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(0)), "0:00");
         assert_eq!(format_duration(Duration::from_secs(65)), "1:05");
         assert_eq!(format_duration(Duration::from_secs(3661)), "1:01:01");
+    }
+
+    #[test]
+    fn successful_jobs_with_omitted_audio_show_a_warning() {
+        let (_temp, mut app) = test_app();
+        let source = app.cwd.join("clip.mp4");
+        let target = app.cwd.join("out").join("clip.mp4");
+        let warning =
+            "Audio stream #2 (apple_apac) was omitted: this FFmpeg build has no decoder for it."
+                .to_string();
+        app.jobs = vec![Job {
+            source: source.clone(),
+            target: target.clone(),
+            kind: MediaKind::Video,
+            options: app.options(),
+        }];
+        app.outcomes = vec![Some(JobOutcome {
+            index: 0,
+            source,
+            target,
+            input_bytes: 100,
+            output_bytes: 50,
+            elapsed: Duration::from_secs(1),
+            error: None,
+            warnings: vec![warning.clone()],
+        })];
+        app.build_summary();
+        assert_eq!(app.summary_items[0].status, SummaryStatus::Success);
+        assert_eq!(
+            app.summary_items[0].message.as_deref(),
+            Some(warning.as_str())
+        );
+    }
+
+    #[test]
+    fn escape_cancels_a_prepared_batch_before_encoding() {
+        let (_temp, mut app) = test_app();
+        app.pending_batch = Some(Plan::default());
+        app.overlay = Overlay::Preflight {
+            lines: vec!["clip.mp4: audio track omitted".to_string()],
+        };
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.pending_batch.is_none());
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.status, "Batch cancelled before encoding.");
     }
 }

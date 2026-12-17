@@ -53,8 +53,29 @@ pub struct MediaInfo {
     pub video_codec: Option<String>,
     pub pixel_format: Option<String>,
     pub audio_codecs: Vec<String>,
+    pub video_streams: Vec<VideoStreamInfo>,
+    pub audio_streams: Vec<AudioStreamInfo>,
     pub bit_rate: Option<u64>,
     pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoStreamInfo {
+    pub index: usize,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: Option<String>,
+    pub default: bool,
+    pub attached_pic: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioStreamInfo {
+    pub index: usize,
+    pub codec: String,
+    pub channels: u32,
+    pub default: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,12 +87,24 @@ struct ProbeOutput {
 
 #[derive(Debug, Deserialize)]
 struct ProbeStream {
+    index: Option<u32>,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    channels: Option<u32>,
     pix_fmt: Option<String>,
     bit_rate: Option<String>,
+    #[serde(default)]
+    disposition: ProbeDisposition,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProbeDisposition {
+    #[serde(default)]
+    default: Option<i32>,
+    #[serde(default)]
+    attached_pic: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,20 +158,43 @@ fn parse_probe_json(json: &str) -> Result<MediaInfo, String> {
 
     let mut found_video = false;
     for stream in parsed.streams {
+        let index = stream.index.unwrap_or(0) as usize;
+        let default = stream.disposition.default.unwrap_or(0) != 0;
+        let attached_pic = stream.disposition.attached_pic.unwrap_or(0) != 0;
         match stream.codec_type.as_deref() {
-            Some("video") if !found_video => {
-                found_video = true;
-                info.video_codec = stream.codec_name.clone();
-                info.pixel_format = stream.pix_fmt.clone();
-                info.width = stream.width;
-                info.height = stream.height;
-                if info.bit_rate.is_none() {
-                    info.bit_rate = stream.bit_rate.as_deref().and_then(parse_u64);
+            Some("video") => {
+                let codec = stream.codec_name.clone().unwrap_or_default();
+                let width = stream.width.unwrap_or(0);
+                let height = stream.height.unwrap_or(0);
+                info.video_streams.push(VideoStreamInfo {
+                    index,
+                    codec: codec.clone(),
+                    width,
+                    height,
+                    pixel_format: stream.pix_fmt.clone(),
+                    default,
+                    attached_pic,
+                });
+                if !found_video {
+                    found_video = true;
+                    info.video_codec = Some(codec);
+                    info.pixel_format = stream.pix_fmt.clone();
+                    info.width = stream.width;
+                    info.height = stream.height;
+                    if info.bit_rate.is_none() {
+                        info.bit_rate = stream.bit_rate.as_deref().and_then(parse_u64);
+                    }
                 }
             }
             Some("audio") => {
                 if let Some(codec) = stream.codec_name {
-                    info.audio_codecs.push(codec);
+                    info.audio_codecs.push(codec.clone());
+                    info.audio_streams.push(AudioStreamInfo {
+                        index,
+                        codec,
+                        channels: stream.channels.unwrap_or(0),
+                        default,
+                    });
                 }
             }
             _ => {}
@@ -146,6 +202,22 @@ fn parse_probe_json(json: &str) -> Result<MediaInfo, String> {
     }
 
     Ok(info)
+}
+
+impl MediaInfo {
+    pub fn select_video(&mut self, index: usize) -> Result<(), String> {
+        let stream = self
+            .video_streams
+            .iter()
+            .find(|stream| stream.index == index)
+            .cloned()
+            .ok_or_else(|| format!("video stream {index} was not found"))?;
+        self.video_codec = Some(stream.codec);
+        self.pixel_format = stream.pixel_format;
+        self.width = Some(stream.width);
+        self.height = Some(stream.height);
+        Ok(())
+    }
 }
 
 fn parse_f64(value: &str) -> Option<f64> {
@@ -234,6 +306,36 @@ mod tests {
         assert_eq!(info.width, Some(2160));
         assert_eq!(info.audio_codecs, Vec::<String>::new());
         assert_eq!(info.duration, Some(0.0));
+    }
+
+    #[test]
+    fn parses_stream_indexes_dispositions_and_audio_channels() {
+        let json = r#"{
+            "streams": [
+                {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+                 "pix_fmt":"yuv420p","disposition":{"default":1,"attached_pic":0}},
+                {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,
+                 "disposition":{"default":1}},
+                {"index":2,"codec_type":"audio","codec_name":"apple_apac","channels":4,
+                 "disposition":{"default":0}},
+                {"index":3,"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,
+                 "disposition":{"attached_pic":1}}
+            ],
+            "format": {"duration":"2.0","size":"12345"}
+        }"#;
+
+        let info = parse_probe_json(json).unwrap();
+        assert_eq!(info.video_streams.len(), 2);
+        assert_eq!(info.audio_streams.len(), 2);
+        assert_eq!(info.video_streams[0].index, 0);
+        assert!(info.video_streams[0].default);
+        assert!(!info.video_streams[0].attached_pic);
+        assert!(info.video_streams[1].attached_pic);
+        assert_eq!(info.audio_streams[0].index, 1);
+        assert_eq!(info.audio_streams[0].channels, 2);
+        assert_eq!(info.audio_streams[1].index, 2);
+        assert_eq!(info.audio_streams[1].codec, "apple_apac");
+        assert!(!info.audio_streams[1].default);
     }
 
     #[test]
