@@ -4,6 +4,7 @@
 //! host OS. No GPU model, vendor default, or per-machine choice is compiled in.
 
 use crate::codec_guidance;
+use crate::image_support::ImageSupport;
 use crate::tools::capture_with_timeout;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -162,6 +163,7 @@ pub struct Capabilities {
     pub filters: BTreeSet<String>,
     pub devices: Vec<PipelineDevice>,
     pub containers: Vec<ContainerInfo>,
+    pub image_support: ImageSupport,
     pub warnings: Vec<String>,
 }
 
@@ -216,6 +218,8 @@ impl Capabilities {
             .collect();
 
         capabilities.devices = discover_devices(&capabilities.active_backends());
+        let image_support = ImageSupport::detect(&capabilities);
+        capabilities.image_support = image_support;
         capabilities
     }
 
@@ -402,6 +406,7 @@ impl Capabilities {
                     label: (*label).to_string(),
                 })
                 .collect(),
+            image_support: ImageSupport::fixture(),
             warnings: Vec::new(),
         }
     }

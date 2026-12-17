@@ -4,11 +4,12 @@ use crate::capabilities::{
 use crate::codec_guidance;
 use crate::config::{
     AUDIO_MODES, DEFAULT_OUTPUT_DIR, EDGE_OPTIONS, EncodeOptions, IMAGE_FORMATS, ImageConfig,
-    MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, SavedCodecChoice, SavedDefaults, VideoConfig,
+    ImageFormatKind, MAX_IMAGE_QUALITY, MIN_IMAGE_QUALITY, SavedCodecChoice, SavedDefaults,
+    VideoConfig,
 };
 use crate::engine::{CANCELLED_MESSAGE, Engine, EngineEvent, JobOutcome};
 use crate::media::{MediaKind, format_bytes, media_kind};
-use crate::plan::{Job, Skipped, plan_jobs};
+use crate::plan::{Job, Skipped, plan_jobs_with_image_support};
 use crate::presets;
 use crate::scan::{self, ScanMessage, ScanOutcome};
 use crate::tools::Tools;
@@ -24,6 +25,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const SAVE_PRESET_VALUE: &str = "\u{0}save";
+const SCAN_MODAL_DELAY: Duration = Duration::from_millis(200);
+const SCAN_MODAL_MIN_VISIBLE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -244,6 +247,13 @@ pub struct App {
 struct ActiveScan {
     receiver: Receiver<ScanMessage>,
     cancel: Arc<AtomicBool>,
+    root: PathBuf,
+    started_at: Instant,
+    modal_shown_at: Option<Instant>,
+    directories: usize,
+    media: usize,
+    warnings: usize,
+    pending_finish: Option<Result<ScanOutcome, String>>,
 }
 
 impl App {
@@ -273,6 +283,11 @@ impl App {
         app.status_kind = if app.has_core_tool_gap()
             || app.capabilities.encoders.is_empty()
             || app.preset_store_error.is_some()
+            || app.capabilities.image_support.magick_error.is_some()
+            || !app
+                .capabilities
+                .image_support
+                .output_supported(ImageFormatKind::Avif)
         {
             StatusKind::Warn
         } else {
@@ -364,7 +379,14 @@ impl App {
         }
 
         app.status = app.ready_status();
-        app.status_kind = if app.has_core_tool_gap() || app.capabilities.encoders.is_empty() {
+        app.status_kind = if app.has_core_tool_gap()
+            || app.capabilities.encoders.is_empty()
+            || app.capabilities.image_support.magick_error.is_some()
+            || !app
+                .capabilities
+                .image_support
+                .output_supported(ImageFormatKind::Avif)
+        {
             StatusKind::Warn
         } else {
             StatusKind::Info
@@ -392,6 +414,19 @@ impl App {
             "FFmpeg reported no video encoders. Press ? for details.".to_string()
         } else if self.preset_store_error.is_some() {
             "Ready. The preset file could not be read; open Preset for details.".to_string()
+        } else if self.capabilities.image_support.magick_error.is_some() {
+            "Ready. ImageMagick could not list its image formats; run `mediamill --check`."
+                .to_string()
+        } else if !self
+            .capabilities
+            .image_support
+            .output_supported(ImageFormatKind::Avif)
+        {
+            "Ready. AVIF image output is unavailable; run `mediamill --check` for image dependency details."
+                .to_string()
+        } else if self.capabilities.image_support.avifenc_broken {
+            "Ready. avifenc cannot run; AVIF images will use the FFmpeg fallback without transparency."
+                .to_string()
         } else if !self.tools.avifenc {
             "Ready. avifenc was not found; AVIF images will use the FFmpeg fallback.".to_string()
         } else {
@@ -497,7 +532,23 @@ impl App {
     }
 
     fn validate_preset(&self, options: &EncodeOptions) -> Result<(), String> {
-        options.video.validate_static(&self.capabilities)
+        options.video.validate_static(&self.capabilities)?;
+        if !self
+            .capabilities
+            .image_support
+            .output_supported(options.image.format)
+        {
+            let hint = self
+                .capabilities
+                .image_support
+                .output_hint(options.image.format)
+                .unwrap_or_else(|| "the required encoder is unavailable".to_string());
+            return Err(format!(
+                "image output {} is unavailable: {hint}",
+                options.image.format.info().label
+            ));
+        }
+        Ok(())
     }
 
     fn preset_summary(&self, options: &EncodeOptions) -> String {
@@ -635,7 +686,7 @@ impl App {
             return;
         }
 
-        if matches!(&self.overlay, Overlay::Scanning { .. }) {
+        if self.scan.is_some() || matches!(&self.overlay, Overlay::Scanning { .. }) {
             if matches!(key.code, KeyCode::Esc) {
                 self.cancel_active_scan();
             }
@@ -1192,13 +1243,17 @@ impl App {
             self.output_dir.clone(),
             Arc::clone(&cancel),
         );
-        self.scan = Some(ActiveScan { receiver, cancel });
-        self.overlay = Overlay::Scanning {
+        self.scan = Some(ActiveScan {
+            receiver,
+            cancel,
             root: root.clone(),
+            started_at: Instant::now(),
+            modal_shown_at: None,
             directories: 0,
             media: 0,
             warnings: 0,
-        };
+            pending_finish: None,
+        });
         self.set_status(
             format!("Scanning {} recursively...", root.display()),
             StatusKind::Info,
@@ -1714,12 +1769,26 @@ impl App {
             }
             Setting::ImageFormat => {
                 for format in IMAGE_FORMATS {
+                    let support = &self.capabilities.image_support;
+                    let enabled = support.output_supported(format.kind);
+                    let detail = if format.kind == ImageFormatKind::Avif
+                        && !support.avif_output_avifenc
+                        && support.avif_output_ffmpeg
+                    {
+                        "FFmpeg fallback; transparency is not preserved".to_string()
+                    } else if enabled {
+                        format!(".{}", format.extension)
+                    } else {
+                        support
+                            .output_hint(format.kind)
+                            .unwrap_or_else(|| "output is unavailable".to_string())
+                    };
                     options.push(PickerOption {
                         label: format.label.to_string(),
-                        detail: format!(".{}", format.extension),
+                        detail,
                         value: format.extension.to_string(),
-                        enabled: true,
-                        note: None,
+                        enabled,
+                        note: (!enabled).then(|| "unavailable".to_string()),
                         section: None,
                     });
                 }
@@ -1870,6 +1939,22 @@ impl App {
                     .iter()
                     .find(|format| format.extension == value)
                 {
+                    if !self
+                        .capabilities
+                        .image_support
+                        .output_supported(format.kind)
+                    {
+                        let hint = self
+                            .capabilities
+                            .image_support
+                            .output_hint(format.kind)
+                            .unwrap_or_else(|| "the required encoder is unavailable".to_string());
+                        self.set_status(
+                            format!("{} output is unavailable: {hint}", format.label),
+                            StatusKind::Error,
+                        );
+                        return;
+                    }
                     self.image.format = format.kind;
                     self.image.quality = format.default_quality;
                 }
@@ -2267,7 +2352,8 @@ impl App {
         }
 
         let files: Vec<PathBuf> = self.selected.iter().cloned().collect();
-        let plan = plan_jobs(&files, &self.options());
+        let plan =
+            plan_jobs_with_image_support(&files, &self.options(), &self.capabilities.image_support);
         if plan.jobs.is_empty() {
             let reason = plan
                 .skipped
@@ -2331,12 +2417,13 @@ impl App {
             self.apply_scan_message(message);
         }
 
-        if disconnected && self.scan.is_some() {
-            self.scan = None;
-            let root = match &self.overlay {
-                Overlay::Scanning { root, .. } => Some(root.clone()),
-                _ => None,
-            };
+        if disconnected
+            && self
+                .scan
+                .as_ref()
+                .is_some_and(|scan| scan.pending_finish.is_none())
+        {
+            let root = self.scan.take().map(|scan| scan.root);
             self.overlay = Overlay::None;
             self.set_status(
                 match root {
@@ -2353,6 +2440,11 @@ impl App {
     fn apply_scan_message(&mut self, message: ScanMessage) {
         match message {
             ScanMessage::Progress(progress) => {
+                if let Some(scan) = &mut self.scan {
+                    scan.directories = progress.directories;
+                    scan.media = progress.media;
+                    scan.warnings = progress.warnings;
+                }
                 if let Overlay::Scanning {
                     directories,
                     media,
@@ -2366,19 +2458,77 @@ impl App {
                 }
             }
             ScanMessage::Finished(result) => {
-                let root = match &self.overlay {
-                    Overlay::Scanning { root, .. } => root.clone(),
-                    _ => PathBuf::new(),
-                };
-                self.scan = None;
-                self.overlay = Overlay::None;
-                match result {
-                    Ok(outcome) => self.apply_scan_outcome(root, outcome),
-                    Err(error) => self.set_status(
-                        format!("Could not scan {}: {error}", root.display()),
-                        StatusKind::Error,
-                    ),
+                let defer = self
+                    .scan
+                    .as_ref()
+                    .and_then(|scan| scan.modal_shown_at)
+                    .is_some_and(|shown| shown.elapsed() < SCAN_MODAL_MIN_VISIBLE);
+                if defer {
+                    if let Some(scan) = &mut self.scan {
+                        scan.pending_finish = Some(result);
+                    }
+                } else {
+                    self.finish_scan(result);
                 }
+            }
+        }
+    }
+
+    fn finish_scan(&mut self, result: Result<ScanOutcome, String>) {
+        let Some(scan) = self.scan.take() else {
+            return;
+        };
+        self.overlay = Overlay::None;
+        match result {
+            Ok(outcome) => self.apply_scan_outcome(scan.root, outcome),
+            Err(error) => self.set_status(
+                format!("Could not scan {}: {error}", scan.root.display()),
+                StatusKind::Error,
+            ),
+        }
+    }
+
+    pub fn update_scan_ui(&mut self) {
+        let finish = self.scan.as_ref().is_some_and(|scan| {
+            scan.pending_finish.is_some()
+                && scan
+                    .modal_shown_at
+                    .is_some_and(|shown| shown.elapsed() >= SCAN_MODAL_MIN_VISIBLE)
+        });
+        if finish {
+            if let Some(result) = self
+                .scan
+                .as_mut()
+                .and_then(|scan| scan.pending_finish.take())
+            {
+                self.finish_scan(result);
+            }
+            return;
+        }
+
+        let show = self.scan.as_ref().is_some_and(|scan| {
+            scan.modal_shown_at.is_none()
+                && scan.pending_finish.is_none()
+                && scan.started_at.elapsed() >= SCAN_MODAL_DELAY
+        });
+        if show {
+            let (root, directories, media, warnings) = match &self.scan {
+                Some(scan) => (
+                    scan.root.clone(),
+                    scan.directories,
+                    scan.media,
+                    scan.warnings,
+                ),
+                None => return,
+            };
+            self.overlay = Overlay::Scanning {
+                root,
+                directories,
+                media,
+                warnings,
+            };
+            if let Some(scan) = &mut self.scan {
+                scan.modal_shown_at = Some(Instant::now());
             }
         }
     }
@@ -2963,6 +3113,7 @@ mod tests {
     fn wait_for_scan(app: &mut App) {
         for _ in 0..600 {
             app.drain_scan();
+            app.update_scan_ui();
             if !app.scan_active() {
                 return;
             }
@@ -2998,7 +3149,7 @@ mod tests {
 
         press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
         assert!(app.scan_active());
-        assert!(matches!(app.overlay, Overlay::Scanning { .. }));
+        assert!(matches!(app.overlay, Overlay::None));
         wait_for_scan(&mut app);
 
         assert!(!app.scan_active());
@@ -3149,6 +3300,44 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::None));
         assert_eq!(app.selected.len(), 1);
         assert!(app.status.contains("Scan cancelled"), "{}", app.status);
+    }
+
+    #[test]
+    fn recursive_scan_modal_is_delayed_and_kept_visible() {
+        let (_temp, mut app) = test_app();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.scan = Some(ActiveScan {
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+            root: app.cwd.clone(),
+            started_at: Instant::now(),
+            modal_shown_at: None,
+            directories: 0,
+            media: 0,
+            warnings: 0,
+            pending_finish: None,
+        });
+
+        app.update_scan_ui();
+        assert!(matches!(app.overlay, Overlay::None));
+
+        app.scan.as_mut().unwrap().started_at =
+            Instant::now() - SCAN_MODAL_DELAY - Duration::from_millis(1);
+        app.update_scan_ui();
+        assert!(matches!(app.overlay, Overlay::Scanning { .. }));
+
+        app.scan.as_mut().unwrap().pending_finish = Some(Ok(ScanOutcome::default()));
+        app.scan.as_mut().unwrap().modal_shown_at =
+            Some(Instant::now() - Duration::from_millis(10));
+        app.update_scan_ui();
+        assert!(matches!(app.overlay, Overlay::Scanning { .. }));
+        assert!(app.scan.is_some());
+
+        app.scan.as_mut().unwrap().modal_shown_at =
+            Some(Instant::now() - SCAN_MODAL_MIN_VISIBLE - Duration::from_millis(1));
+        app.update_scan_ui();
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(!app.scan_active());
     }
 
     #[test]
@@ -3420,6 +3609,33 @@ mod tests {
         assert!(app.load_preset("Bad preset").is_err());
         assert_eq!(app.options(), before);
         assert_eq!(app.active_preset, None);
+    }
+
+    #[test]
+    fn unavailable_image_outputs_are_disabled_and_rejected() {
+        let (_temp, mut app) = test_app();
+        app.image.format = ImageFormatKind::Webp;
+        app.capabilities.image_support.avif_output_avifenc = false;
+        app.capabilities.image_support.avif_output_ffmpeg = false;
+
+        let (_, formats) = app.picker_data(Setting::ImageFormat).unwrap();
+        let avif = formats
+            .iter()
+            .find(|option| option.value == "avif")
+            .unwrap();
+        assert!(!avif.enabled);
+        assert!(avif.detail.contains("libavif"), "{}", avif.detail);
+
+        app.apply_option_value(Setting::ImageFormat, "avif");
+        assert_eq!(app.image.format, ImageFormatKind::Webp);
+        assert!(
+            app.status.contains("AVIF output is unavailable"),
+            "{}",
+            app.status
+        );
+
+        app.image.format = ImageFormatKind::Avif;
+        assert!(app.validate_preset(&app.options()).is_err());
     }
 
     #[test]

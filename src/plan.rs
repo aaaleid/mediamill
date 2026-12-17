@@ -1,4 +1,5 @@
 use crate::capabilities::codec_label;
+use crate::image_support::ImageSupport;
 use crate::media::{MediaKind, media_kind};
 use std::collections::BTreeSet;
 use std::env;
@@ -48,6 +49,14 @@ pub struct Plan {
 /// Build the output queue. Existing outputs are skipped unless overwrite is on.
 /// A source file is never allowed to be its own output target.
 pub fn plan_jobs(files: &[PathBuf], options: &EncodeOptions) -> Plan {
+    plan_jobs_with_image_support(files, options, &ImageSupport::fixture())
+}
+
+pub fn plan_jobs_with_image_support(
+    files: &[PathBuf],
+    options: &EncodeOptions,
+    image_support: &ImageSupport,
+) -> Plan {
     let mut plan = Plan::default();
     let mut sources = BTreeSet::new();
     let mut planned_targets = BTreeSet::new();
@@ -73,6 +82,38 @@ pub fn plan_jobs(files: &[PathBuf], options: &EncodeOptions) -> Plan {
                 reason: "file no longer exists".to_string(),
             });
             continue;
+        }
+
+        if kind == MediaKind::Image {
+            let extension = source
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default();
+            if !image_support.input_supported(extension) {
+                let hint = image_support
+                    .input_hint(extension)
+                    .unwrap_or_else(|| "the required decoder is unavailable".to_string());
+                plan.skipped.push(Skipped {
+                    source: source.clone(),
+                    target: None,
+                    reason: format!("{extension} image input is unavailable: {hint}"),
+                });
+                continue;
+            }
+            if !image_support.output_supported(options.image.format) {
+                let hint = image_support
+                    .output_hint(options.image.format)
+                    .unwrap_or_else(|| "the required encoder is unavailable".to_string());
+                plan.skipped.push(Skipped {
+                    source: source.clone(),
+                    target: None,
+                    reason: format!(
+                        "{} image output is unavailable: {hint}",
+                        options.image.format.info().label
+                    ),
+                });
+                continue;
+            }
         }
 
         let extension = match kind {
@@ -226,6 +267,7 @@ fn absolute_lexical(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::config::{ImageConfig, ImageFormatKind, VideoConfig};
+    use crate::image_support::FormatSupport;
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
@@ -310,6 +352,72 @@ mod tests {
         options.overwrite = true;
         let plan = plan_jobs(&[video], &options);
         assert_eq!(plan.jobs.len(), 1);
+    }
+
+    #[test]
+    fn skips_images_with_unavailable_input_or_output_support() {
+        let temp = tempdir().unwrap();
+        let heic = temp.path().join("still.heic");
+        let png = temp.path().join("still.png");
+        fs::write(&heic, b"x").unwrap();
+        fs::write(&png, b"x").unwrap();
+        let options = test_options("out");
+
+        let mut support = ImageSupport::fixture();
+        support
+            .formats
+            .insert("heic".to_string(), FormatSupport::default());
+        let plan = plan_jobs_with_image_support(std::slice::from_ref(&heic), &options, &support);
+        assert!(plan.jobs.is_empty());
+        assert!(
+            plan.skipped[0].reason.contains("libheif"),
+            "{:?}",
+            plan.skipped
+        );
+
+        let mut support = ImageSupport::fixture();
+        support.formats.insert(
+            "webp".to_string(),
+            FormatSupport {
+                read: true,
+                write: false,
+            },
+        );
+        let mut options = options;
+        options.image.format = ImageFormatKind::Webp;
+        let plan = plan_jobs_with_image_support(std::slice::from_ref(&png), &options, &support);
+        assert!(plan.jobs.is_empty());
+        assert!(
+            plan.skipped[0].reason.contains("libwebp"),
+            "{:?}",
+            plan.skipped
+        );
+
+        let avif = temp.path().join("still.avif");
+        fs::write(&avif, b"x").unwrap();
+        let mut support = ImageSupport::fixture();
+        support.avif_input = false;
+        let mut options = test_options("out-avif");
+        options.image.format = ImageFormatKind::Jpeg;
+        let plan = plan_jobs_with_image_support(std::slice::from_ref(&avif), &options, &support);
+        assert!(plan.jobs.is_empty());
+        assert!(
+            plan.skipped[0].reason.contains("AV1 decoder"),
+            "{:?}",
+            plan.skipped
+        );
+
+        let mut support = ImageSupport::fixture();
+        support.avif_output_avifenc = false;
+        support.avif_output_ffmpeg = false;
+        options.image.format = ImageFormatKind::Avif;
+        let plan = plan_jobs_with_image_support(std::slice::from_ref(&png), &options, &support);
+        assert!(plan.jobs.is_empty());
+        assert!(
+            plan.skipped[0].reason.contains("libavif"),
+            "{:?}",
+            plan.skipped
+        );
     }
 
     #[test]

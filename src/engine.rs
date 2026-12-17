@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::media::{MediaInfo, MediaKind, is_avif, probe};
 use crate::plan::{Job, same_file};
-use crate::tools::on_path;
+use crate::tools::{avifenc_usable, on_path};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -258,7 +258,7 @@ fn encode_image(
     match format.kind {
         ImageFormatKind::Avif => {
             let quality = clamp_image_quality(image.quality);
-            if on_path("avifenc") && on_path("magick") {
+            if avifenc_usable() && on_path("magick") {
                 let preprocessed = TempPath::new(temp_path_in(parent, "png"));
                 let preprocess = build_magick_preprocess_command(
                     input,

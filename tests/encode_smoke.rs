@@ -1,9 +1,9 @@
 //! End-to-end encoder checks. These need the external tools MediaMill uses.
 
 use mediamill::capabilities::{Backend, Capabilities};
-use mediamill::config::IMAGE_FORMATS;
+use mediamill::config::{IMAGE_FORMATS, ImageFormatKind};
 use mediamill::engine::{Engine, EngineEvent};
-use mediamill::plan::{EncodeOptions, plan_jobs};
+use mediamill::plan::{EncodeOptions, plan_jobs, plan_jobs_with_image_support};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -202,5 +202,73 @@ fn every_software_encoder_for_the_default_codec_and_image_format_encodes() {
         assert_eq!(plan.jobs.len(), 1);
         let outcomes = run_jobs(plan.jobs);
         assert!(outcomes[0].succeeded(), "{:?}", outcomes[0].error);
+    }
+}
+
+#[test]
+#[ignore = "requires ffmpeg, ffprobe, ImageMagick, avifenc, and all image input delegates"]
+fn all_advertised_image_input_formats_encode() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("input");
+    let output = temp.path().join("output");
+    fs::create_dir_all(&input).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    let base = make_image(&input, "base.png", false);
+    let capabilities = Capabilities::load();
+    let mut options = EncodeOptions::initial(&capabilities);
+    options.image.format = ImageFormatKind::Png;
+    options.image.quality = ImageFormatKind::Png.info().default_quality;
+    options.overwrite = true;
+
+    for extension in ["bmp", "gif", "heic", "jpeg", "jxl", "png", "tiff", "webp"] {
+        let source = input.join(format!("source-{extension}.{extension}"));
+        let status = Command::new("magick")
+            .arg(&base)
+            .arg(&source)
+            .status()
+            .expect("run magick");
+        assert!(status.success(), "could not create {extension} input");
+    }
+    let avif_source = input.join("source-avif.avif");
+    let status = Command::new("avifenc")
+        .args(["-q", "70"])
+        .arg(&base)
+        .arg(&avif_source)
+        .status()
+        .expect("run avifenc");
+    assert!(status.success(), "could not create AVIF input");
+
+    let mut sources: Vec<_> = fs::read_dir(&input)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != &base)
+        .collect();
+    sources.sort();
+    assert_eq!(sources.len(), 9);
+
+    for (index, source) in sources.into_iter().enumerate() {
+        options.output_dir = output
+            .join(format!("case-{index}"))
+            .to_string_lossy()
+            .into_owned();
+        let plan = plan_jobs_with_image_support(
+            std::slice::from_ref(&source),
+            &options,
+            &capabilities.image_support,
+        );
+        assert!(
+            plan.skipped.is_empty(),
+            "{} was skipped: {:?}",
+            source.display(),
+            plan.skipped
+        );
+        assert_eq!(plan.jobs.len(), 1);
+        let outcomes = run_jobs(plan.jobs);
+        assert!(
+            outcomes[0].succeeded(),
+            "{} failed: {:?}",
+            source.display(),
+            outcomes[0].error
+        );
     }
 }

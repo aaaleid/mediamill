@@ -3,6 +3,7 @@ pub mod capabilities;
 pub mod codec_guidance;
 pub mod config;
 pub mod engine;
+pub mod image_support;
 pub mod media;
 pub mod plan;
 pub mod presets;

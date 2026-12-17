@@ -923,6 +923,10 @@ fn draw_help(frame: &mut Frame, app: &App) {
             Style::new().fg(MUTED),
         )),
         Line::from(Span::styled(
+            "Run `mediamill --check` for per-format image delegate support.",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(Span::styled(
             "AVIF fallback via FFmpeg drops alpha; avifenc keeps it.",
             Style::new().fg(MUTED),
         )),

@@ -85,6 +85,12 @@ retry with a different encoder or with the CPU.
 | `ffprobe` | Yes | Video metadata and progress |
 | `magick` (ImageMagick 7) | Yes | Image conversion |
 | `avifenc` (libavif) | Recommended | AVIF images with alpha |
+| `libheif` | For HEIC/HEIF input | ImageMagick HEIF decoder |
+| `libjxl` | For JPEG XL input | ImageMagick JPEG XL decoder |
+| `libjpeg-turbo` | For JPEG input/output | ImageMagick JPEG support |
+| `libpng` | For PNG input/output | ImageMagick PNG support |
+| `libtiff` | For TIFF input | ImageMagick TIFF support |
+| `libwebp` | For WebP input/output | ImageMagick WebP support |
 
 Every video encoder in the picker comes from the installed FFmpeg build. To see
 which encoders and hardware backends are available:
@@ -96,9 +102,24 @@ $ ffmpeg -filters
 $ mediamill --capabilities
 ```
 
-Image input support follows the installed ImageMagick delegates. AVIF inputs are
-decoded through FFmpeg before they enter the image pipeline, so they work even when
-ImageMagick was built without AVIF support.
+Image input support follows the installed ImageMagick delegates. The libraries
+above are optional ImageMagick dependencies on Arch and similar distributions;
+installing `imagemagick` alone may leave the corresponding image formats without a
+working decoder. Run `mediamill --check` after installation to see per-format
+support and installation hints. AVIF inputs are decoded through FFmpeg before they
+enter the image pipeline, so they work even when ImageMagick was built without AVIF
+support.
+
+For Arch/Omarchy, the complete image and video dependency set used by the release
+screenshots is:
+
+```console
+sudo pacman -S --needed ffmpeg imagemagick libpng libheif libjxl libjpeg-turbo libtiff libwebp libavif
+```
+
+Cargo installs the MediaMill binary but cannot install these system libraries.
+Run `mediamill --check` after installing to verify each image format before
+encoding.
 
 ## Installation
 
@@ -131,7 +152,7 @@ mediamill                       # open the current directory
 mediamill ~/Videos              # open a folder
 mediamill /media/archive/clip.mp4
 mediamill ~/Videos --output processed --strip-metadata
-mediamill --check               # report external tool versions and exit
+mediamill --check               # report tools, versions, and image format support
 mediamill --capabilities        # print discovered encoders, devices, and containers
 ```
 
@@ -378,6 +399,9 @@ Images are a separate pipeline:
 Images do not expose hardware encode, decode, or scale stages. Animated inputs use
 the first frame. AVIF output preserves alpha with `avifenc`; the FFmpeg fallback
 writes an opaque image and is intended only when `avifenc` is unavailable.
+When ImageMagick cannot load a decoder, MediaMill reports the affected format and
+the required library in `--check` and skips those image inputs with a specific
+reason instead of failing inside ImageMagick.
 
 ## Outputs and safety
 
@@ -410,13 +434,13 @@ synthetic demo media only and contain no personal paths or files. They are attac
 to the GitHub Release for that version rather than committed to Git, so the
 repository does not grow with every release.
 
-![MediaMill 0.5.2 main interface after recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.5.2/v0.5.2-main.png)
+![MediaMill 0.6.0 main interface after recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.6.0/v0.6.0-main.png)
 
-![MediaMill 0.5.2 help showing recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.5.2/v0.5.2-help.png)
+![MediaMill 0.6.0 help showing recursive selection](https://github.com/aaaleid/mediamill/releases/download/v0.6.0/v0.6.0-help.png)
 
-![MediaMill 0.5.2 codec picker](https://github.com/aaaleid/mediamill/releases/download/v0.5.2/v0.5.2-codec-picker.png)
+![MediaMill 0.6.0 codec picker](https://github.com/aaaleid/mediamill/releases/download/v0.6.0/v0.6.0-codec-picker.png)
 
-The previous 0.5.1, 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived as
+The previous 0.5.2, 0.5.1, 0.5.0, 0.4.0, 0.3.0, and 0.2.0 captures remain archived as
 GitHub Release assets.
 
 ## Development

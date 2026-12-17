@@ -4,6 +4,7 @@ use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -101,6 +102,9 @@ pub fn version_line(tool: &str) -> Option<String> {
         .stdin(Stdio::null())
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = if output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stderr)
     } else {
@@ -110,6 +114,13 @@ pub fn version_line(tool: &str) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Whether `avifenc` is present and responds to its version probe. A binary with
+/// missing shared libraries is not usable even when it still exists on PATH.
+pub fn avifenc_usable() -> bool {
+    static USABLE: OnceLock<bool> = OnceLock::new();
+    *USABLE.get_or_init(|| on_path("avifenc") && version_line("avifenc").is_some())
 }
 
 #[derive(Debug, Clone)]

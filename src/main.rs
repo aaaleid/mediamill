@@ -3,6 +3,7 @@ use clap::Parser;
 use mediamill::app::{App, Screen};
 use mediamill::capabilities::Capabilities;
 use mediamill::codec_guidance;
+use mediamill::image_support::FormatStatus;
 use mediamill::media::media_kind;
 use mediamill::tools::{Tools, version_line};
 use mediamill::ui;
@@ -76,6 +77,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()
     loop {
         app.drain_engine();
         app.drain_scan();
+        app.update_scan_ui();
         terminal.draw(|frame| ui::draw(frame, app))?;
 
         let timeout = if app.screen == Screen::Running || app.scan_active() {
@@ -180,6 +182,8 @@ fn run_capabilities() {
         );
     }
 
+    print_image_support(&capabilities);
+
     if !capabilities.warnings.is_empty() {
         println!();
         println!("Warnings:");
@@ -265,22 +269,37 @@ fn run_check() {
     ];
 
     for (label, binary, available, purpose) in checks {
-        let mark = if available { "ok" } else { "missing" };
+        let version = available.then(|| version_line(binary)).flatten();
+        let mark = if !available {
+            "missing"
+        } else if version.is_none() {
+            "broken"
+        } else {
+            "ok"
+        };
         println!("  {mark:<8} {label:<12} {purpose}");
-        if available {
-            if let Some(version) = version_line(binary) {
-                println!("           {version}");
-            }
+        if let Some(version) = version {
+            println!("           {version}");
         }
     }
 
+    let capabilities = Capabilities::load();
+    print_image_support(&capabilities);
+
     println!();
     if tools.ffmpeg && tools.ffprobe && tools.magick {
-        if tools.avifenc {
+        if !capabilities
+            .image_support
+            .output_supported(mediamill::config::ImageFormatKind::Avif)
+        {
+            println!(
+                "Core tools found, but AVIF output is unavailable; see the image support report."
+            );
+        } else if capabilities.image_support.avif_output_avifenc {
             println!("All tools found. AVIF image jobs will keep transparency.");
         } else {
             println!(
-                "Core tools found. Without avifenc, AVIF images fall back to FFmpeg \
+                "Core tools found. Without a working avifenc, AVIF images fall back to FFmpeg \
                  and transparency is not kept."
             );
         }
@@ -289,5 +308,32 @@ fn run_check() {
             "Some core tools are missing. Video jobs need ffmpeg + ffprobe; \
              image jobs need ImageMagick."
         );
+    }
+}
+
+fn print_image_support(capabilities: &Capabilities) {
+    let support = &capabilities.image_support;
+    println!();
+    println!("Image input support:");
+    print_format_statuses(&support.input_status());
+    println!();
+    println!("Image output support:");
+    print_format_statuses(&support.output_status());
+    if let Some(error) = &support.magick_error {
+        println!("  ImageMagick probe failed: {error}");
+    }
+    if support.avifenc_broken {
+        println!("  avifenc is installed but cannot run; AVIF output uses the FFmpeg fallback.");
+    }
+}
+
+fn print_format_statuses(statuses: &[FormatStatus]) {
+    for status in statuses {
+        let mark = if status.available { "ok" } else { "missing" };
+        print!("  {mark:<8} {}", status.label);
+        if let Some(hint) = &status.hint {
+            print!(" — {hint}");
+        }
+        println!();
     }
 }
